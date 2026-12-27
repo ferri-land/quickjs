@@ -971,6 +971,41 @@ JS_EXTERN JSValue JS_NewObjectFrom(JSContext *ctx, int count,
                                    const JSAtom *props,
                                    const JSValue *values);
 // takes ownership of the values
+// The names and flags of an object's properties, in order. Objects that were
+// built the same way share one. It never changes while a reference is held.
+typedef struct JSShape JSLayout;
+
+// 'props' must be distinct; returns NULL on exception
+JS_EXTERN JSLayout *JS_NewLayout(JSContext *ctx, int count,
+                                 const JSAtom *props);
+// returns NULL if the layout can't be shared, e.g. after a property was deleted
+JS_EXTERN JSLayout *JS_DupLayout(JSLayout *layout);
+JS_EXTERN void JS_FreeLayout(JSRuntime *rt, JSLayout *layout);
+// true if every property is a writable, enumerable and configurable value
+JS_EXTERN bool JS_IsPlainLayout(JSLayout *layout);
+// a plain object with one value for each name of a layout that JS_NewLayout
+// returned; takes ownership of 'values', also when it fails
+JS_EXTERN JSValue JS_NewObjectOfLayout(JSContext *ctx, JSLayout *layout,
+                                       const JSValue *values);
+
+// Borrowed from an object, and only good until something may change it.
+typedef struct JSObjectView {
+    JSLayout *layout;
+    const JSValueConst *slots; // the values, if the layout is plain
+    const JSValueConst *items; // the elements of a row
+    uint32_t slot_count;
+    uint32_t item_count;       // may be less than the array's length
+    int ref_count;
+    JSClassID class_id;
+    // an Array with its elements side by side and no property but 'length',
+    // which is its first slot
+    bool is_row;
+} JSObjectView;
+
+// returns false if 'obj' is no object
+JS_EXTERN bool JS_ViewObject(JSContext *ctx, JSValueConst obj,
+                             JSObjectView *view);
+
 JS_EXTERN JSValue JS_NewObjectFromStr(JSContext *ctx, int count,
                                       const char **props,
                                       const JSValue *values);
@@ -1126,9 +1161,32 @@ JS_EXTERN JSValue JS_NewArrayBuffer(JSContext *ctx, uint8_t *buf, size_t len,
                                     void *opaque, bool is_shared);
 JS_EXTERN JSValue JS_NewArrayBufferCopy(JSContext *ctx, const uint8_t *buf, size_t len);
 JS_EXTERN void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj);
+
+typedef struct JSArrayBufferMemory {
+    uint8_t *data;
+    size_t byte_length;
+    int max_byte_length; // -1 if not resizable
+    // what to hand to JSMallocFunctions.js_free if 'data' is quickjs's own,
+    // else NULL and 'realloc_func', if there is one, frees 'data'
+    void *block;
+    JSReallocArrayBufferDataFunc *realloc_func;
+    void *opaque;
+} JSArrayBufferMemory;
+
+// Whose the memory of an ArrayBuffer is. Returns false if it can't be
+// released: 'obj' is no ArrayBuffer, or shared, detached, immutable or small.
+JS_EXTERN bool JS_GetArrayBufferMemory(JSRuntime *rt, JSValueConst obj,
+                                       JSArrayBufferMemory *mem);
+// detaches the ArrayBuffer without freeing the memory, which is the
+// caller's to free from then on and no longer counts against the memory limit
+JS_EXTERN bool JS_ReleaseArrayBuffer(JSRuntime *rt, JSValueConst obj,
+                                     JSArrayBufferMemory *mem);
 JS_EXTERN uint8_t *JS_GetArrayBuffer(JSContext *ctx, size_t *psize, JSValueConst obj);
 JS_EXTERN bool JS_IsArrayBuffer(JSValueConst obj);
 // returns true or false if obj is an ArrayBuffer, -1 otherwise
+// whether a TypedArray or DataView was made without a length on a resizable
+// buffer, and so follows that
+JS_EXTERN bool JS_IsLengthTracking(JSValueConst obj);
 JS_EXTERN int JS_IsImmutableArrayBuffer(JSValueConst obj);
 // returns 0 if obj is an ArrayBuffer, -1 otherwise
 JS_EXTERN int JS_SetImmutableArrayBuffer(JSValueConst obj, bool immutable);
@@ -1349,6 +1407,14 @@ JS_EXTERN int JS_SetModulePrivateValue(JSContext *ctx, JSModuleDef *m, JSValue v
 JS_EXTERN JSValue JS_GetModulePrivateValue(JSContext *ctx, JSModuleDef *m);
 
 /* JS Job support */
+
+// A value of the embedder's that follows control flow through promises: a
+// callback given to then(), what comes after an await and a queued job all run
+// in the context that was in force when they were set up. It is JS_UNDEFINED
+// to begin with and again after each job.
+JS_EXTERN JSValue JS_GetAsyncContext(JSRuntime *rt);
+// takes ownership of 'val', returns the context that was in force
+JS_EXTERN JSValue JS_SwapAsyncContext(JSRuntime *rt, JSValue val);
 
 typedef JSValue JSJobFunc(JSContext *ctx, int argc, JSValueConst *argv);
 JS_EXTERN int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,

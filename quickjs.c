@@ -243,6 +243,9 @@ typedef struct JSStringRope JSStringRope;
 #define JS_VALUE_GET_STRING(v) ((JSString *)JS_VALUE_GET_PTR(v))
 #define JS_VALUE_GET_STRING_ROPE(v) ((JSStringRope *)JS_VALUE_GET_PTR(v))
 
+#define JS_PARKED_SHAPE_COUNT 64 /* power of two */
+#define JS_PARKED_SHAPE_MAX_PROPS 32
+
 typedef enum {
     JS_GC_PHASE_NONE,
     JS_GC_PHASE_DECREF,
@@ -417,6 +420,7 @@ struct JSRuntime {
     void *dynamic_code_hooks_opaque;
 
     struct list_head job_list; /* list of JSJobEntry.link */
+    JSValue async_context; /* see JS_SwapAsyncContext() */
 
     bool module_normalize_has_attr;
     union {
@@ -446,6 +450,11 @@ struct JSRuntime {
     int shape_hash_size;
     int shape_hash_count; /* number of hashed shapes */
     JSShape **shape_hash;
+    /* the last shapes that an object left for the next one, see
+       js_park_shape(); NULL if empty */
+    JSShape *parked_shapes[JS_PARKED_SHAPE_COUNT];
+    uint32_t parked_shape_idx;
+    bool no_parked_shapes; /* true while the collector runs, and at the end */
     void *user_opaque;
     void *libc_opaque;
     JSRuntimeFinalizerState *finalizers;
@@ -1097,6 +1106,7 @@ typedef struct JSJobEntry {
     struct list_head link;
     JSContext *ctx;
     JSJobFunc *job_func;
+    JSValue async_context; /* in force while the job runs */
     int argc;
     JSValue argv[];
 } JSJobEntry;
@@ -1267,6 +1277,7 @@ typedef struct JSPromiseReactionData {
     struct list_head link; /* not used in promise_reaction_job */
     JSValue resolving_funcs[2];
     JSValue handler;
+    JSValue async_context; /* that then() or await was called in */
 } JSPromiseReactionData;
 
 enum {
@@ -1573,6 +1584,7 @@ static void async_func_mark(JSRuntime *rt, JSAsyncFunctionState *s,
                             JS_MarkFunc *mark_func);
 static int JS_AddIntrinsicBasicObjects(JSContext *ctx);
 static void js_free_shape(JSRuntime *rt, JSShape *sh);
+static void js_free_parked_shapes(JSRuntime *rt);
 static void js_free_shape_null(JSRuntime *rt, JSShape *sh);
 static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
                                    JSShapeProperty **pprs);
@@ -2541,6 +2553,7 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
 
     JS_UpdateStackTop(rt);
 
+    rt->async_context = JS_UNDEFINED;
     rt->current_exception = JS_UNINITIALIZED;
 
     return rt;
@@ -2753,8 +2766,9 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
 }
 
 /* return 0 if OK, < 0 if exception */
-int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
-                  int argc, JSValueConst *argv)
+static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func,
+                          int argc, JSValueConst *argv,
+                          JSValueConst async_context)
 {
     JSRuntime *rt = ctx->rt;
     JSJobEntry *e;
@@ -2767,12 +2781,31 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
         return -1;
     e->ctx = ctx;
     e->job_func = job_func;
+    e->async_context = js_dup(async_context);
     e->argc = argc;
     for(i = 0; i < argc; i++) {
         e->argv[i] = js_dup(argv[i]);
     }
     list_add_tail(&e->link, &rt->job_list);
     return 0;
+}
+
+int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+                  int argc, JSValueConst *argv)
+{
+    return js_enqueue_job(ctx, job_func, argc, argv, ctx->rt->async_context);
+}
+
+JSValue JS_GetAsyncContext(JSRuntime *rt)
+{
+    return js_dup(rt->async_context);
+}
+
+JSValue JS_SwapAsyncContext(JSRuntime *rt, JSValue val)
+{
+    JSValue prev = rt->async_context;
+    rt->async_context = val;
+    return prev;
 }
 
 bool JS_IsJobPending(JSRuntime *rt)
@@ -2806,7 +2839,10 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     e = list_entry(rt->job_list.next, JSJobEntry, link);
     list_del(&e->link);
     ctx = e->ctx;
+    JS_FreeValueRT(rt, JS_SwapAsyncContext(rt, e->async_context));
     res = e->job_func(e->ctx, e->argc, vc(e->argv));
+    /* what the job set is not for whoever comes next */
+    JS_FreeValueRT(rt, JS_SwapAsyncContext(rt, JS_UNDEFINED));
     for(i = 0; i < e->argc; i++)
         JS_FreeValue(ctx, e->argv[i]);
     if (JS_IsException(res))
@@ -2916,9 +2952,11 @@ void JS_FreeRuntime(JSRuntime *rt)
         JSJobEntry *e = list_entry(el, JSJobEntry, link);
         for(i = 0; i < e->argc; i++)
             JS_FreeValueRT(rt, e->argv[i]);
+        JS_FreeValueRT(rt, e->async_context);
         js_free_rt(rt, e);
     }
     init_list_head(&rt->job_list);
+    JS_FreeValueRT(rt, JS_SwapAsyncContext(rt, JS_UNDEFINED));
 
     JS_RunGC(rt);
 
@@ -6255,6 +6293,41 @@ static void js_free_shape(JSRuntime *rt, JSShape *sh)
     }
 }
 
+/* Drop the reference of an object that is freed, or moves on from 'sh' to a
+   shape that was found. Had nobody else 'sh', the next object that is built
+   the same way would have to make it anew. It is kept for that one instead,
+   until others push it out or the collector runs. */
+static inline void js_park_shape(JSRuntime *rt, JSShape *sh)
+{
+    JSShape **slot, *old;
+
+    if (JS_REF_COUNT(sh) != 1 || !sh->is_hashed || rt->no_parked_shapes ||
+        sh->prop_count > JS_PARKED_SHAPE_MAX_PROPS) {
+        js_free_shape(rt, sh);
+        return;
+    }
+    slot = &rt->parked_shapes[rt->parked_shape_idx++ &
+                              (JS_PARKED_SHAPE_COUNT - 1)];
+    old = *slot;
+    *slot = sh;
+    if (old)
+        js_free_shape(rt, old);
+}
+
+static void js_free_parked_shapes(JSRuntime *rt)
+{
+    JSShape *sh;
+    int i;
+
+    for(i = 0; i < JS_PARKED_SHAPE_COUNT; i++) {
+        sh = rt->parked_shapes[i];
+        if (sh) {
+            rt->parked_shapes[i] = NULL;
+            js_free_shape(rt, sh);
+        }
+    }
+}
+
 static void js_free_shape_null(JSRuntime *rt, JSShape *sh)
 {
     if (sh)
@@ -6834,6 +6907,91 @@ JSValue JS_NewObject(JSContext *ctx)
 {
     /* inline JS_NewObjectClass(ctx, JS_CLASS_OBJECT); */
     return JS_NewObjectProtoClass(ctx, ctx->class_proto[JS_CLASS_OBJECT], JS_CLASS_OBJECT);
+}
+
+static_assert(sizeof(JSProperty) == sizeof(JSValue),
+              "JSObjectView.slots has the values of plain properties");
+
+bool JS_ViewObject(JSContext *ctx, JSValueConst obj, JSObjectView *view)
+{
+    JSObject *p;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return false;
+    p = JS_VALUE_GET_OBJ(obj);
+    view->layout = p->shape;
+    view->slots = (const JSValueConst *)p->prop;
+    view->slot_count = p->shape->prop_count;
+    view->ref_count = JS_REF_COUNT(p);
+    view->class_id = p->class_id;
+    view->is_row = p->class_id == JS_CLASS_ARRAY && p->fast_array &&
+        p->shape == ctx->array_shape;
+    if (view->is_row) {
+        view->items = (const JSValueConst *)p->u.array.u.values;
+        view->item_count = p->u.array.count;
+    } else {
+        view->items = NULL;
+        view->item_count = 0;
+    }
+    return true;
+}
+
+bool JS_IsPlainLayout(JSLayout *sh)
+{
+    int i;
+
+    if (sh->deleted_prop_count != 0)
+        return false;
+    for(i = 0; i < sh->prop_count; i++) {
+        if (get_shape_prop(sh)[i].flags != JS_PROP_C_W_E)
+            return false;
+    }
+    return true;
+}
+
+JSLayout *JS_NewLayout(JSContext *ctx, int count, const JSAtom *props)
+{
+    JSShape *sh;
+    JSValue obj;
+    int i;
+
+    obj = JS_NewObject(ctx);
+    if (JS_IsException(obj))
+        return NULL;
+    for(i = 0; i < count; i++) {
+        if (JS_DefinePropertyValue(ctx, obj, props[i], JS_NULL,
+                                   JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, obj);
+            return NULL;
+        }
+    }
+    sh = js_dup_shape(JS_VALUE_GET_OBJ(obj)->shape);
+    JS_FreeValue(ctx, obj);
+    if (sh->prop_count != count || !sh->is_hashed) {
+        js_free_shape(ctx->rt, sh);
+        JS_ThrowTypeError(ctx, "a name is twice in a layout");
+        return NULL;
+    }
+    return sh;
+}
+
+JSLayout *JS_DupLayout(JSLayout *layout)
+{
+    /* one that is not hashed changes with the only object that has it */
+    return layout->is_hashed ? js_dup_shape(layout) : NULL;
+}
+
+void JS_FreeLayout(JSRuntime *rt, JSLayout *layout)
+{
+    js_free_shape(rt, layout);
+}
+
+JSValue JS_NewObjectOfLayout(JSContext *ctx, JSLayout *layout,
+                             const JSValue *values)
+{
+    /* takes the values, also when it fails */
+    return JS_NewObjectFromShape(ctx, js_dup_shape(layout), JS_CLASS_OBJECT,
+                                 (JSProperty *)values);
 }
 
 static void js_function_set_properties(JSContext *ctx, JSValue func_obj,
@@ -7497,7 +7655,7 @@ static void free_object(JSRuntime *rt, JSObject *p)
     js_free_rt(rt, p->prop);
     /* as an optimization we destroy the shape immediately without
        putting it in gc_zero_ref_count_list */
-    js_free_shape(rt, sh);
+    js_park_shape(rt, sh);
 
     /* fail safe */
     p->shape = NULL;
@@ -7918,6 +8076,10 @@ static void gc_free_cycles(JSRuntime *rt)
 
 void JS_RunGC(JSRuntime *rt)
 {
+    /* what a parked shape refers to is not garbage to the collector */
+    rt->no_parked_shapes = true;
+    js_free_parked_shapes(rt);
+
     /* decrement the reference of the children of each object. mark =
        1 after this pass. */
     gc_decref(rt);
@@ -7929,6 +8091,7 @@ void JS_RunGC(JSRuntime *rt)
     gc_free_cycles(rt);
 
     js_arena_trim(rt);
+    rt->no_parked_shapes = rt->in_free;
 }
 
 /* Return false if not an object or if the object has already been
@@ -10678,7 +10841,7 @@ static JSProperty *add_property(JSContext *ctx,
                 p->prop = new_prop;
             }
             p->shape = js_dup_shape(new_sh);
-            js_free_shape(ctx->rt, sh);
+            js_park_shape(ctx->rt, sh);
             return &p->prop[new_sh->prop_count - 1];
         } else if (JS_REF_COUNT(sh) != 1) {
             /* if the shape is shared, clone it */
@@ -56496,6 +56659,7 @@ static void promise_reaction_data_free(JSRuntime *rt,
     JS_FreeValueRT(rt, rd->resolving_funcs[0]);
     JS_FreeValueRT(rt, rd->resolving_funcs[1]);
     JS_FreeValueRT(rt, rd->handler);
+    JS_FreeValueRT(rt, rd->async_context);
     js_free_rt(rt, rd);
 }
 
@@ -56610,7 +56774,7 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
         args[2] = rd->handler;
         args[3] = js_bool(is_reject);
         args[4] = value;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        js_enqueue_job(ctx, promise_reaction_job, 5, args, rd->async_context);
         list_del(&rd->link);
         promise_reaction_data_free(ctx->rt, rd);
     }
@@ -56819,6 +56983,7 @@ static void js_promise_mark(JSRuntime *rt, JSValueConst val,
             JS_MarkValue(rt, rd->resolving_funcs[0], mark_func);
             JS_MarkValue(rt, rd->resolving_funcs[1], mark_func);
             JS_MarkValue(rt, rd->handler, mark_func);
+            JS_MarkValue(rt, rd->async_context, mark_func);
         }
     }
     JS_MarkValue(rt, s->promise_result, mark_func);
@@ -57414,6 +57579,7 @@ static __exception int perform_promise_then(JSContext *ctx,
         if (!JS_IsFunction(ctx, handler))
             handler = JS_UNDEFINED;
         rd->handler = js_dup(handler);
+        rd->async_context = js_dup(ctx->rt->async_context);
         rd_array[i] = rd;
     }
 
@@ -57430,7 +57596,7 @@ static __exception int perform_promise_then(JSContext *ctx,
         args[2] = rd->handler;
         args[3] = js_bool(i);
         args[4] = s->promise_result;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        js_enqueue_job(ctx, promise_reaction_job, 5, args, rd->async_context);
         for(i = 0; i < 2; i++)
             promise_reaction_data_free(ctx->rt, rd_array[i]);
     }
@@ -60353,19 +60519,13 @@ static JSValue js_array_buffer_get_resizable(JSContext *ctx,
     return js_bool(array_buffer_is_resizable(abuf));
 }
 
-void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
+static void js_array_buffer_forget_data(JSArrayBuffer *abuf)
 {
-    JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER);
     struct list_head *el;
 
-    if (!abuf || abuf->detached)
-        return;
-    if (abuf->realloc_func) {
-        abuf->realloc_func(ctx->rt, abuf->opaque, abuf->data, 0);
-        // don't free it again in the finalizer
-        abuf->realloc_func = NULL;
-        abuf->opaque = NULL;
-    }
+    // don't free it again in the finalizer
+    abuf->realloc_func = NULL;
+    abuf->opaque = NULL;
     abuf->data = NULL;
     abuf->byte_length = 0;
     abuf->detached = true;
@@ -60382,6 +60542,66 @@ void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
             p->u.array.u.ptr = NULL;
         }
     }
+}
+
+void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
+{
+    JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER);
+
+    if (!abuf || abuf->detached)
+        return;
+    if (abuf->realloc_func)
+        abuf->realloc_func(ctx->rt, abuf->opaque, abuf->data, 0);
+    js_array_buffer_forget_data(abuf);
+}
+
+bool JS_GetArrayBufferMemory(JSRuntime *rt, JSValueConst obj,
+                             JSArrayBufferMemory *mem)
+{
+    JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER);
+    JSMallocBlockHeader *b;
+
+    if (!abuf || abuf->detached || abuf->immutable)
+        return false;
+    mem->data = abuf->data;
+    mem->byte_length = abuf->byte_length;
+    mem->max_byte_length = abuf->max_byte_length;
+    mem->block = NULL;
+    mem->realloc_func = abuf->realloc_func;
+    mem->opaque = abuf->opaque;
+    if (abuf->realloc_func == js_array_buffer_realloc) {
+        mem->realloc_func = NULL;
+        b = container_of(abuf->data, JSMallocBlockHeader, user_data);
+        /* what is in an arena cannot leave it */
+        if (b->u.block_idx != JS_ARENA_FREE_NIL || b == arena_zero_block(rt))
+            return false;
+        mem->block = b;
+    }
+    return true;
+}
+
+bool JS_ReleaseArrayBuffer(JSRuntime *rt, JSValueConst obj,
+                           JSArrayBufferMemory *mem)
+{
+    JSMallocState *s = &rt->malloc_state;
+
+    if (!JS_GetArrayBufferMemory(rt, obj, mem))
+        return false;
+    if (mem->block) {
+        s->malloc_count--;
+        s->malloc_size -= js_arena_usable_size(rt, mem->data) + MALLOC_OVERHEAD;
+    }
+    js_array_buffer_forget_data(JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER));
+    return true;
+}
+
+bool JS_IsLengthTracking(JSValueConst obj)
+{
+    JSObject *p = object_or_null(obj);
+
+    return p && (is_typed_array(p->class_id) ||
+                 p->class_id == JS_CLASS_DATAVIEW) &&
+        p->u.typed_array->track_rab;
 }
 
 int JS_IsImmutableArrayBuffer(JSValueConst obj)
