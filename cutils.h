@@ -1835,17 +1835,20 @@ static int gettimeofday_msvc(struct timeval *tp)
 {
   static const uint64_t EPOCH = ((uint64_t)116444736000000000ULL);
 
-  SYSTEMTIME  system_time;
   FILETIME    file_time;
   uint64_t    time;
 
-  GetSystemTime(&system_time);
-  SystemTimeToFileTime(&system_time, &file_time);
+  // GetSystemTime() moves in steps of up to 16 ms
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT >= 0x0602 // Windows 8
+  GetSystemTimePreciseAsFileTime(&file_time);
+#else
+  GetSystemTimeAsFileTime(&file_time);
+#endif
   time = ((uint64_t)file_time.dwLowDateTime);
   time += ((uint64_t)file_time.dwHighDateTime) << 32;
 
   tp->tv_sec = (long)((time - EPOCH) / 10000000L);
-  tp->tv_usec = (long)(system_time.wMilliseconds * 1000);
+  tp->tv_usec = (long)((time - EPOCH) % 10000000L / 10);
 
   return 0;
 }
