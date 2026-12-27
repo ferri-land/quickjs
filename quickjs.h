@@ -1158,6 +1158,15 @@ JS_EXTERN JSValue JS_NewProxy(JSContext *ctx, JSValueConst target,
 
 JS_EXTERN JSValue JS_NewDate(JSContext *ctx, double epoch_ms);
 JS_EXTERN bool JS_IsDate(JSValueConst v);
+// What a Number, String, Boolean, Symbol, BigInt or Date object holds, without
+// valueOf(), which a script may replace. Undefined for any other value.
+JS_EXTERN JSValue JS_GetPrimitiveValue(JSContext *ctx, JSValueConst obj);
+JS_EXTERN JSValue JS_NewRegExp(JSContext *ctx, JSValueConst source,
+                               JSValueConst flags);
+// The source and flags that JS_NewRegExp() makes the same of. Returns -1 with
+// an exception for what is no RegExp.
+JS_EXTERN int JS_GetRegExp(JSContext *ctx, JSValueConst obj, JSValue *psource,
+                           JSValue *pflags);
 
 JS_EXTERN JSValue JS_GetProperty(JSContext *ctx, JSValueConst this_obj, JSAtom prop);
 JS_EXTERN JSValue JS_GetPropertyUint32(JSContext *ctx, JSValueConst this_obj,

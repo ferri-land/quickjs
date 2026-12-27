@@ -51324,6 +51324,55 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
     return string_buffer_end(b);
 }
 
+JSValue JS_NewRegExp(JSContext *ctx, JSValueConst source, JSValueConst flags)
+{
+    JSValue pattern, bc;
+
+    pattern = JS_ToString(ctx, source);
+    if (JS_IsException(pattern))
+        return JS_EXCEPTION;
+    bc = js_compile_regexp(ctx, pattern, flags);
+    if (JS_IsException(bc)) {
+        JS_FreeValue(ctx, pattern);
+        return JS_EXCEPTION;
+    }
+    return js_regexp_constructor_internal(ctx, JS_UNDEFINED, pattern, bc);
+}
+
+int JS_GetRegExp(JSContext *ctx, JSValueConst obj, JSValue *psource,
+                 JSValue *pflags)
+{
+    /* in the order of the letters */
+    static const struct { uint16_t mask; char letter; } flags[] = {
+        { LRE_FLAG_INDICES, 'd' }, { LRE_FLAG_GLOBAL, 'g' },
+        { LRE_FLAG_IGNORECASE, 'i' }, { LRE_FLAG_MULTILINE, 'm' },
+        { LRE_FLAG_DOTALL, 's' }, { LRE_FLAG_UNICODE, 'u' },
+        { LRE_FLAG_UNICODE_SETS, 'v' }, { LRE_FLAG_STICKY, 'y' },
+    };
+    JSRegExp *re = js_get_regexp(ctx, obj, true);
+    char str[countof(flags)];
+    int bits, len;
+    size_t i;
+
+    if (!re)
+        return -1;
+    bits = lre_get_flags(str8(re->bytecode));
+    len = 0;
+    for (i = 0; i < countof(flags); i++) {
+        if (bits & flags[i].mask)
+            str[len++] = flags[i].letter;
+    }
+    *psource = js_regexp_get_source(ctx, obj);
+    if (JS_IsException(*psource))
+        return -1;
+    *pflags = js_new_string8_len(ctx, str, len);
+    if (JS_IsException(*pflags)) {
+        JS_FreeValue(ctx, *psource);
+        return -1;
+    }
+    return 0;
+}
+
 static JSValue js_regexp_get_flag(JSContext *ctx, JSValueConst this_val, int mask)
 {
     JSRegExp *re;
@@ -60780,6 +60829,21 @@ JSValue JS_NewDate(JSContext *ctx, double epoch_ms)
         return JS_EXCEPTION;
     JS_SetObjectData(ctx, obj, js_float64(time_clip(epoch_ms)));
     return obj;
+}
+
+JSValue JS_GetPrimitiveValue(JSContext *ctx, JSValueConst obj)
+{
+    switch (JS_GetClassID(obj)) {
+    case JS_CLASS_NUMBER:
+    case JS_CLASS_STRING:
+    case JS_CLASS_BOOLEAN:
+    case JS_CLASS_SYMBOL:
+    case JS_CLASS_BIG_INT:
+    case JS_CLASS_DATE:
+        return js_dup(JS_VALUE_GET_OBJ(obj)->u.object_data);
+    default:
+        return JS_UNDEFINED;
+    }
 }
 
 bool JS_IsDate(JSValueConst v)

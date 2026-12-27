@@ -3428,6 +3428,45 @@ static void bigint_words(void)
     JS_FreeRuntime(rt);
 }
 
+static void unwrapped_objects(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue obj, val, source, flags, copy;
+
+    val = eval(ctx, "for (const C of [Number, Date, Boolean]) C.prototype.valueOf = null;"
+                    "Object.defineProperty(RegExp.prototype, 'flags', { value: 'g' });"
+                    "Object.defineProperty(RegExp.prototype, 'global', { value: true })");
+    assert(!JS_IsException(val));
+    JS_FreeValue(ctx, val);
+    obj = eval(ctx, "new Number(7)");
+    val = JS_GetPrimitiveValue(ctx, obj);
+    assert(JS_VALUE_GET_INT(val) == 7);
+    JS_FreeValue(ctx, obj);
+    obj = eval(ctx, "new Date(5)");
+    val = JS_GetPrimitiveValue(ctx, obj);
+    assert(JS_IsNumber(val));
+    JS_FreeValue(ctx, obj);
+    assert(JS_IsUndefined(JS_GetPrimitiveValue(ctx, JS_NULL)));
+    obj = eval(ctx, "/a\\/[/]b/imy");
+    assert(JS_GetRegExp(ctx, obj, &source, &flags) == 0);
+    copy = JS_NewRegExp(ctx, source, flags);
+    assert(JS_IsRegExp(copy));
+    JS_FreeValue(ctx, copy);
+    copy = JS_NewStringLen(ctx, "imy", 3);
+    assert(JS_IsStrictEqual(ctx, flags, copy));
+    JS_FreeValue(ctx, copy);
+    assert(JS_IsException(JS_NewRegExp(ctx, flags, source)));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, source);
+    JS_FreeValue(ctx, flags);
+    JS_FreeValue(ctx, obj);
+    assert(JS_GetRegExp(ctx, JS_NULL, &source, &flags) == -1);
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -3491,5 +3530,6 @@ int main(void)
     request_halt();
     uint8array_view();
     bigint_words();
+    unwrapped_objects();
     return 0;
 }
