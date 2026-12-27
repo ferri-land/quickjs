@@ -4922,7 +4922,9 @@ static no_inline int string_buffer_realloc(StringBuffer *s, int new_len, int c)
         JS_ThrowRangeError(s->ctx, "invalid string length");
         return string_buffer_set_error(s);
     }
-    new_size = min_int(max_int(new_len, s->size * 3 / 2), JS_STRING_LEN_MAX);
+    /* 24: one that starts empty would grow by a character at a time */
+    new_size = min_int(max_int(max_int(new_len, 24), s->size * 3 / 2),
+                       JS_STRING_LEN_MAX);
     if (!s->is_wide_char && c >= 0x100) {
         return string_buffer_widen(s, new_size);
     }
@@ -45615,8 +45617,8 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
     JSValue obj, sep = JS_UNDEFINED, el;
     StringBuffer b_s, *b = &b_s;
     JSString *p = NULL;
-    int64_t i, n;
-    int c;
+    int64_t i, n, size;
+    int c, is_wide;
     JSValue *arrp;
     uint32_t count32;
 
@@ -45635,7 +45637,21 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
         else
             c = -1;
     }
-    string_buffer_init(ctx, b, 0);
+    /* text alone, as after split(), has a length that is known */
+    is_wide = p && p->is_wide_char;
+    size = 0;
+    if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == n && n > 0) {
+        size = (n - 1) * (p ? p->len : 1);
+        for(i = 0; i < n; i++) {
+            if (JS_VALUE_GET_TAG(arrp[i]) != JS_TAG_STRING)
+                break;
+            size += JS_VALUE_GET_STRING(arrp[i])->len;
+            is_wide |= JS_VALUE_GET_STRING(arrp[i])->is_wide_char;
+        }
+        if (i < n || size > JS_STRING_LEN_MAX)
+            size = is_wide = 0;
+    }
+    string_buffer_init2(ctx, b, size, is_wide);
 
     for(i = 0; i < n; i++) {
         if (i > 0) {
@@ -51606,14 +51622,16 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
 }
 
 /* delete portions of a string that match a given regex */
-static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue arg)
+/* Puts 'with' as it is in the place of what matches. */
+static JSValue js_regexp_replace_text(JSContext *ctx, JSValueConst this_val,
+                                      JSValueConst arg, JSString *with)
 {
     JSRegExp *re = js_get_regexp(ctx, this_val, true);
     JSString *str;
     JSValue str_val, val;
     uint8_t *re_bytecode;
     int ret;
-    uint8_t **capture, *str_buf;
+    uint8_t **capture, *str_buf, *few_captures[16];
     int alloc_count, shift, re_flags;
     int next_src_pos, start, end;
     int64_t last_index;
@@ -51639,7 +51657,9 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
     }
     // capture[] also holds the registers
     alloc_count = lre_get_alloc_count(re_bytecode);
-    if (alloc_count > 0) {
+    if (alloc_count > 0 && alloc_count <= countof(few_captures)) {
+        capture = few_captures;
+    } else if (alloc_count > 0) {
         capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
         if (!capture)
             goto fail;
@@ -51685,6 +51705,8 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
             if (string_buffer_concat(b, str, next_src_pos, start))
                 goto fail;
         }
+        if (string_buffer_concat(b, with, 0, with->len))
+            goto fail;
         next_src_pos = end;
         if (!(re_flags & LRE_FLAG_GLOBAL)) {
             if (JS_SetProperty(ctx, this_val, JS_ATOM_lastIndex,
@@ -51704,11 +51726,13 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
     if (string_buffer_concat(b, str, next_src_pos, str->len))
         goto fail;
     JS_FreeValue(ctx, str_val);
-    js_free(ctx, capture);
+    if (capture != few_captures)
+        js_free(ctx, capture);
     return string_buffer_end(b);
 fail:
     JS_FreeValue(ctx, str_val);
-    js_free(ctx, capture);
+    if (capture != few_captures)
+        js_free(ctx, capture);
     string_buffer_free(b);
     return JS_EXCEPTION;
 }
@@ -52090,6 +52114,8 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
     JSValueConst args[6];
     JSValue flags, str, rep_val, matched, tab, rep_str, namedCaptures, res;
     JSString *p, *sp, *rp;
+    JSRegExp *re;
+    int re_flags;
     StringBuffer b_s, *b = &b_s;
     ValueBuffer v_b, *results = &v_b;
     int nextSourcePosition, n, j, functionalReplace, is_global, fullUnicode;
@@ -52141,9 +52167,15 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
             goto exception;
     }
 
-    if (rp && rp->len == 0 && is_global && js_is_standard_regexp(ctx, rx)) {
+    /* 'flags' may be a property of the script's own */
+    re = js_get_regexp(ctx, rx, false);
+    re_flags = re ? lre_get_flags(str8(re->bytecode)) : 0;
+    if (rp && string_indexof_char(rp, '$', 0) < 0 && is_global &&
+        (re_flags & LRE_FLAG_GLOBAL) &&
+        fullUnicode == !!(re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) &&
+        js_is_standard_regexp(ctx, rx)) {
         /* use faster version for simple cases */
-        res = JS_RegExpDelete(ctx, rx, str);
+        res = js_regexp_replace_text(ctx, rx, str, rp);
         goto done;
     }
     for(;;) {
