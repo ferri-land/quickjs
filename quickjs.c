@@ -2392,6 +2392,15 @@ static inline bool js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
     return unlikely(sp < rt->stack_limit);
 }
 
+bool JS_CheckStack(JSContext *ctx, size_t size)
+{
+    if (js_check_stack_overflow(ctx->rt, size)) {
+        JS_ThrowStackOverflow(ctx);
+        return false;
+    }
+    return true;
+}
+
 static int js_random_bytes(JSRuntime *rt, void *buf, size_t len)
 {
     if (!rt->random_bytes)
@@ -4099,14 +4108,27 @@ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
     return __JS_NewAtom(rt, p, JS_ATOM_TYPE_STRING);
 }
 
+static bool js_is_ascii(const void *buf, size_t len)
+{
+    const uint8_t *p = buf;
+    uint64_t v, all = 0;
+
+    for(; len >= sizeof(v); p += sizeof(v), len -= sizeof(v)) {
+        memcpy(&v, p, sizeof(v));
+        all |= v;
+    }
+    while (len-- > 0)
+        all |= *p++;
+    return !(all & UINT64_C(0x8080808080808080));
+}
+
 /* `str` may be pure ASCII or UTF-8 encoded */
 JSAtom JS_NewAtomLen(JSContext *ctx, const char *str, size_t len)
 {
     JSValue val;
 
-    if (len == 0 || !is_digit(*str)) {
-        // TODO(chqrlie): this does not work if `str` has UTF-8 encoded contents
-        // bug example: `({ "\u00c3\u00a9": 1 }).\u00e9` evaluates to `1`.
+    // the bytes of UTF-8 are not the characters that an atom is found by
+    if (len == 0 || (!is_digit(*str) && js_is_ascii(str, len))) {
         JSAtom atom = __JS_FindAtom(ctx->rt, str, len, JS_ATOM_TYPE_STRING);
         if (atom)
             return atom;
@@ -5169,16 +5191,26 @@ JSValue JS_NewStringLen(JSContext *ctx, const char *buf, size_t buf_len)
 JSValue JS_NewStringUTF16(JSContext *ctx, const uint16_t *buf, size_t len)
 {
     JSString *str;
+    uint16_t all = 0;
+    size_t i;
 
     if (unlikely(!len))
         return js_empty_string(ctx->rt);
     if (unlikely(len > JS_STRING_LEN_MAX))
         return JS_ThrowRangeError(ctx, "invalid string length");
 
-    str = js_alloc_string(ctx, len, 1);
+    for(i = 0; i < len; i++)
+        all |= buf[i];
+    str = js_alloc_string(ctx, len, all > 0xff);
     if (unlikely(!str))
         return JS_EXCEPTION;
-    memcpy(str16(str), buf, len * sizeof(*buf));
+    if (all > 0xff) {
+        memcpy(str16(str), buf, len * sizeof(*buf));
+    } else {
+        for(i = 0; i < len; i++)
+            str8(str)[i] = buf[i];
+        str8(str)[len] = '\0';
+    }
     return JS_MKPTR(JS_TAG_STRING, str);
 }
 
@@ -5880,12 +5912,56 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
     return ret;
 }
 
+/* a short flat string and an integer; frees 'op1' */
+static JSValue js_concat_string_int(JSContext *ctx, JSValue op1, int32_t val)
+{
+    JSString *p, *p1 = JS_VALUE_GET_STRING(op1);
+    char buf[32];
+    int i, len, new_len;
+
+    len = i32toa(buf, val);
+    new_len = p1->len + len;
+    // see JS_ConcatString2()
+    if (JS_REF_COUNT(p1) == 1 && p1->atom_type == 0 &&
+        js_malloc_usable_size(ctx, p1) >=
+        sizeof(*p1) + (new_len << p1->is_wide_char) + 1 - p1->is_wide_char) {
+        p = p1;
+        p->hash = 0;
+    } else {
+        p = js_alloc_string(ctx, new_len, p1->is_wide_char);
+        if (!p) {
+            JS_FreeValue(ctx, op1);
+            return JS_EXCEPTION;
+        }
+        memcpy(str8(p), str8(p1), p1->len << p1->is_wide_char);
+    }
+    if (p->is_wide_char) {
+        for(i = 0; i < len; i++)
+            str16(p)[p1->len + i] = buf[i];
+    } else {
+        memcpy(str8(p) + p1->len, buf, len);
+        str8(p)[new_len] = '\0';
+    }
+    if (p == p1) {
+        p->len = new_len;
+        return op1;
+    }
+    JS_FreeValue(ctx, op1);
+    return JS_MKPTR(JS_TAG_STRING, p);
+}
+
 /* op1 and op2 are converted to strings. For convenience, op1 or op2 =
    JS_EXCEPTION are accepted and return JS_EXCEPTION.  */
 static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
 {
     JSString *p1, *p2;
 
+    if (JS_VALUE_GET_TAG(op2) == JS_TAG_INT &&
+        JS_VALUE_GET_TAG(op1) == JS_TAG_STRING &&
+        JS_VALUE_GET_STRING(op1)->kind == JS_STRING_KIND_NORMAL &&
+        JS_VALUE_GET_STRING(op1)->len <= JS_STRING_ROPE_SHORT2_LEN) {
+        return js_concat_string_int(ctx, op1, JS_VALUE_GET_INT(op2));
+    }
     if (unlikely(!tag_is_string(JS_VALUE_GET_TAG(op1)))) {
         op1 = JS_ToStringFree(ctx, op1);
         if (JS_IsException(op1)) {
@@ -49491,6 +49567,29 @@ exception:
     return ret;
 }
 
+/* takes 'val', whose characters are ASCII, and returns it if none changes */
+static JSValue js_ascii_case_conv(JSContext *ctx, JSValue val, int to_lower)
+{
+    JSString *q, *p = JS_VALUE_GET_STRING(val);
+    const uint8_t *src = str8(p);
+    uint8_t *dst, first = to_lower ? 'A' : 'a';
+    int i, len = p->len;
+
+    for(i = 0; i < len && (uint8_t)(src[i] - first) >= 26; i++)
+        continue;
+    if (i == len)
+        return val;
+    q = js_alloc_string(ctx, len, 0);
+    if (q) {
+        dst = str8(q);
+        for(i = 0; i < len; i++)
+            dst[i] = src[i] ^ (((uint8_t)(src[i] - first) < 26) << 5);
+        dst[len] = '\0';
+    }
+    JS_FreeValue(ctx, val);
+    return q ? JS_MKPTR(JS_TAG_STRING, q) : JS_EXCEPTION;
+}
+
 static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
                                      int argc, JSValueConst *argv, int to_lower)
 {
@@ -49506,6 +49605,8 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_STRING(val);
     if (p->len == 0)
         return val;
+    if (!p->is_wide_char && js_is_ascii(str8(p), p->len))
+        return js_ascii_case_conv(ctx, val, to_lower);
     if (string_buffer_init(ctx, b, p->len))
         goto fail;
     for(i = 0; i < p->len;) {
