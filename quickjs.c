@@ -16041,6 +16041,73 @@ JSValue JS_NewBigUint64(JSContext *ctx, uint64_t v)
     }
 }
 
+JSValue JS_NewBigIntWords(JSContext *ctx, bool is_negative, size_t count,
+                          const uint64_t *words)
+{
+    js_limb_t limb, carry;
+    JSBigInt *r;
+    size_t i, len;
+
+    while (count > 0 && words[count - 1] == 0)
+        count--;
+    if (count > JS_BIGINT_MAX_SIZE / 2)
+        return JS_ThrowRangeError(ctx, "BigInt is too large to allocate");
+    len = count * 2;
+    r = js_bigint_new(ctx, len + 1); /* one more for the sign */
+    if (!r)
+        return JS_EXCEPTION;
+    carry = is_negative;
+    for (i = 0; i <= len; i++) {
+        limb = i < len ? words[i / 2] >> (i % 2 * JS_LIMB_BITS) : 0;
+        if (is_negative) {
+            limb = ~limb + carry;
+            carry = carry && limb == 0;
+        }
+        r->tab[i] = limb;
+    }
+    return JS_CompactBigInt(ctx, js_bigint_normalize(ctx, r));
+}
+
+size_t JS_GetBigIntWords(JSValueConst val, bool *pis_negative, size_t max,
+                         uint64_t *words)
+{
+    JSBigIntBuf buf;
+    const JSBigInt *p;
+    js_limb_t limb, carry;
+    uint64_t word;
+    size_t i, count;
+    bool is_negative;
+
+    if (JS_VALUE_GET_TAG(val) == JS_TAG_SHORT_BIG_INT)
+        p = js_bigint_set_short(&buf, val);
+    else if (JS_VALUE_GET_TAG(val) == JS_TAG_BIG_INT)
+        p = JS_VALUE_GET_PTR(val);
+    else
+        return SIZE_MAX;
+    is_negative = js_bigint_sign(p);
+    if (pis_negative)
+        *pis_negative = is_negative;
+    carry = is_negative;
+    count = 0;
+    word = 0;
+    for (i = 0; i < p->len; i++) {
+        limb = p->tab[i];
+        if (is_negative) {
+            limb = ~limb + carry;
+            carry = carry && limb == 0;
+        }
+        word |= (uint64_t)limb << (i % 2 * JS_LIMB_BITS);
+        if (i % 2 == 1 || i == p->len - 1) {
+            if (word != 0)
+                count = i / 2 + 1;
+            if (i / 2 < max)
+                words[i / 2] = word;
+            word = 0;
+        }
+    }
+    return count;
+}
+
 /* return NaN if bad bigint literal */
 static JSValue JS_StringToBigInt(JSContext *ctx, JSValue val)
 {
@@ -39946,6 +40013,11 @@ typedef enum BCTagEnum {
 
 #define BC_VERSION 30
 
+int JS_GetBytecodeVersion(void)
+{
+    return BC_VERSION;
+}
+
 typedef struct BCWriterState {
     JSContext *ctx;
     DynBuf dbuf;
@@ -56097,6 +56169,11 @@ static JSMapState *js_get_collection(JSValueConst obj)
     if (class_id != JS_CLASS_MAP && class_id != JS_CLASS_SET)
         return NULL;
     return JS_GetOpaque(obj, class_id);
+}
+
+JSValue JS_GetAsyncIteratorPrototype(JSContext *ctx)
+{
+    return js_dup(ctx->async_iterator_proto);
 }
 
 JSValue JS_NewCollection(JSContext *ctx, bool is_set)

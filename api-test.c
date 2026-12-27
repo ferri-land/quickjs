@@ -3393,6 +3393,41 @@ static void uint8array_view(void)
     JS_FreeRuntime(rt);
 }
 
+static void bigint_words(void)
+{
+    static const char *const literals[] = {
+        "0n", "1n", "-1n", "2147483647n", "-2147483648n", "0x80000000n",
+        "0xffffffffn", "-0xffffffffn", "0x7fffffffffffffffn",
+        "-0x8000000000000000n", "0x8000000000000000n", "0xffffffffffffffffn",
+        "-0x10000000000000000n", "0x123456789abcdef0fedcba9876543210n",
+        "-0xffffffffffffffffffffffffffffffffn", "-0x80000000000000000000000000000000n",
+    };
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    uint64_t words[4], zeros[4] = { 5, 0, 0, 0 };
+    JSValue val, copy;
+    bool is_negative;
+    size_t i, count;
+
+    for (i = 0; i < countof(literals); i++) {
+        val = eval(ctx, literals[i]);
+        count = JS_GetBigIntWords(val, &is_negative, countof(words), words);
+        assert(count <= 2);
+        assert(is_negative == (literals[i][0] == '-'));
+        copy = JS_NewBigIntWords(ctx, is_negative, count, words);
+        assert(JS_IsStrictEqual(ctx, val, copy));
+        assert(JS_VALUE_GET_TAG(val) == JS_VALUE_GET_TAG(copy));
+        JS_FreeValue(ctx, copy);
+        JS_FreeValue(ctx, val);
+    }
+    val = JS_NewBigIntWords(ctx, false, countof(zeros), zeros);
+    assert(JS_GetBigIntWords(val, NULL, 0, NULL) == 1);
+    JS_FreeValue(ctx, val);
+    assert(JS_GetBigIntWords(JS_NULL, NULL, 0, NULL) == SIZE_MAX);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -3455,5 +3490,6 @@ int main(void)
     collections();
     request_halt();
     uint8array_view();
+    bigint_words();
     return 0;
 }

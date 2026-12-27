@@ -902,6 +902,13 @@ static inline JSValue JS_NewUint64(JSContext *ctx, uint64_t val)
 JS_EXTERN JSValue JS_NewNumber(JSContext *ctx, double d);
 JS_EXTERN JSValue JS_NewBigInt64(JSContext *ctx, int64_t v);
 JS_EXTERN JSValue JS_NewBigUint64(JSContext *ctx, uint64_t v);
+// The absolute value in words, the lowest first.
+JS_EXTERN JSValue JS_NewBigIntWords(JSContext *ctx, bool is_negative,
+                                    size_t count, const uint64_t *words);
+// Writes the lowest 'max' words and returns how many there are: none for 0, and
+// SIZE_MAX for what is no BigInt. 'pis_negative' may be NULL.
+JS_EXTERN size_t JS_GetBigIntWords(JSValueConst val, bool *pis_negative,
+                                   size_t max, uint64_t *words);
 
 static inline bool JS_IsNumber(JSValueConst v)
 {
@@ -1374,6 +1381,8 @@ JS_EXTERN bool JS_IsPromise(JSValueConst val);
 JS_EXTERN void JS_PromiseMarkAsHandled(JSContext *ctx, JSValueConst promise);
 JS_EXTERN JSValue JS_NewSettledPromise(JSContext *ctx, bool is_reject, JSValueConst value);
 
+// %AsyncIteratorPrototype%, which has no name in the language.
+JS_EXTERN JSValue JS_GetAsyncIteratorPrototype(JSContext *ctx);
 // A Map or a Set as it is, whatever a script made of its methods.
 JS_EXTERN JSValue JS_NewCollection(JSContext *ctx, bool is_set);
 // -1 if 'obj' is neither.
@@ -1587,6 +1596,8 @@ typedef struct JSSABTab {
 #define JS_WRITE_OBJ_REFERENCE (1 << 3) /* allow object references to encode arbitrary object graph */
 #define JS_WRITE_OBJ_STRIP_SOURCE  (1 << 4) /* do not write source code information */
 #define JS_WRITE_OBJ_STRIP_DEBUG   (1 << 5) /* do not write debug information */
+// Changes with the format that JS_WriteObject() writes.
+JS_EXTERN int JS_GetBytecodeVersion(void);
 JS_EXTERN uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj, int flags);
 JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
                                    int flags, JSSABTab *psab_tab);
