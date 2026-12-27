@@ -350,6 +350,8 @@ struct JSRuntime {
     void *dynamic_code_hooks_opaque;
 
     struct list_head job_list; /* list of JSJobEntry.link */
+    struct list_head tick_list; /* the same, see JS_EnqueueTick() */
+    bool in_microtasks; /* job_list is being emptied, and ticks wait for that */
     JSValue async_context; /* see JS_SwapAsyncContext() */
 
     bool module_normalize_has_attr;
@@ -2469,6 +2471,7 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     init_list_head(&rt->string_list);
 #endif
     init_list_head(&rt->job_list);
+    init_list_head(&rt->tick_list);
 
     rt->random_bytes = random_bytes;
     rt->random_opaque = random_opaque;
@@ -2725,15 +2728,14 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
 }
 
 /* return 0 if OK, < 0 if exception */
-static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func,
-                          int argc, JSValueConst *argv,
+static int js_enqueue_job(JSContext *ctx, struct list_head *list,
+                          JSJobFunc *job_func, int argc, JSValueConst *argv,
                           JSValueConst async_context)
 {
-    JSRuntime *rt = ctx->rt;
     JSJobEntry *e;
     int i;
 
-    assert(!rt->in_free);
+    assert(!ctx->rt->in_free);
 
     e = js_malloc(ctx, sizeof(*e) + argc * sizeof(JSValue));
     if (!e)
@@ -2745,14 +2747,31 @@ static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func,
     for(i = 0; i < argc; i++) {
         e->argv[i] = js_dup(argv[i]);
     }
-    list_add_tail(&e->link, &rt->job_list);
+    list_add_tail(&e->link, list);
     return 0;
 }
 
 int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
                   int argc, JSValueConst *argv)
 {
-    return js_enqueue_job(ctx, job_func, argc, argv, ctx->rt->async_context);
+    return js_enqueue_job(ctx, &ctx->rt->job_list, job_func, argc, argv,
+                          ctx->rt->async_context);
+}
+
+int JS_EnqueueTick(JSContext *ctx, JSJobFunc *job_func,
+                   int argc, JSValueConst *argv)
+{
+    return js_enqueue_job(ctx, &ctx->rt->tick_list, job_func, argc, argv,
+                          ctx->rt->async_context);
+}
+
+/* the list that the next job is taken from, or NULL if there is none */
+static struct list_head *js_next_job_list(JSRuntime *rt)
+{
+    if (!list_empty(&rt->job_list) &&
+        (rt->in_microtasks || list_empty(&rt->tick_list)))
+        return &rt->job_list;
+    return list_empty(&rt->tick_list) ? NULL : &rt->tick_list;
 }
 
 JSValue JS_GetAsyncContext(JSRuntime *rt)
@@ -2769,33 +2788,35 @@ JSValue JS_SwapAsyncContext(JSRuntime *rt, JSValue val)
 
 bool JS_IsJobPending(JSRuntime *rt)
 {
-    return !list_empty(&rt->job_list);
+    return js_next_job_list(rt) != NULL;
 }
 
 JSContext *JS_GetPendingJobContext(JSRuntime *rt)
 {
-    if (JS_IsJobPending(rt)) {
-        return list_entry(rt->job_list.next, JSJobEntry, link)->ctx;
-    }
-    return NULL;
+    struct list_head *list = js_next_job_list(rt);
+
+    return list ? list_entry(list->next, JSJobEntry, link)->ctx : NULL;
 }
 
 /* return < 0 if exception, 0 if no job pending, 1 if a job was
    executed successfully. the context of the job is stored in '*pctx' */
 int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
 {
+    struct list_head *list;
     JSContext *ctx;
     JSJobEntry *e;
     JSValue res;
     int i, ret;
 
-    if (list_empty(&rt->job_list)) {
+    list = js_next_job_list(rt);
+    rt->in_microtasks = list == &rt->job_list;
+    if (!list) {
         *pctx = NULL;
         return 0;
     }
 
     /* get the first pending job and execute it */
-    e = list_entry(rt->job_list.next, JSJobEntry, link);
+    e = list_entry(list->next, JSJobEntry, link);
     list_del(&e->link);
     ctx = e->ctx;
     JS_FreeValueRT(rt, JS_SwapAsyncContext(rt, e->async_context));
@@ -2907,6 +2928,11 @@ void JS_FreeRuntime(JSRuntime *rt)
     rt->in_free = true;
     JS_FreeValueRT(rt, rt->current_exception);
 
+    while (!list_empty(&rt->tick_list)) {
+        el = rt->tick_list.next;
+        list_del(el);
+        list_add_tail(el, &rt->job_list);
+    }
     list_for_each_safe(el, el1, &rt->job_list) {
         JSJobEntry *e = list_entry(el, JSJobEntry, link);
         for(i = 0; i < e->argc; i++)
@@ -57532,7 +57558,8 @@ static void js_enqueue_reaction(JSContext *ctx, JSValueConst handler,
     args[2] = handler;
     args[3] = js_bool(is_reject);
     args[4] = value;
-    js_enqueue_job(ctx, promise_reaction_job, 5, args, async_context);
+    js_enqueue_job(ctx, &ctx->rt->job_list, promise_reaction_job, 5, args,
+                   async_context);
 }
 
 static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,

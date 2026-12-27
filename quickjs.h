@@ -1527,6 +1527,10 @@ JS_EXTERN JSValue JS_SwapAsyncContext(JSRuntime *rt, JSValue val);
 typedef JSValue JSJobFunc(JSContext *ctx, int argc, JSValueConst *argv);
 JS_EXTERN int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
                             int argc, JSValueConst *argv);
+// For process.nextTick(): all ticks run before the next microtask, and once a
+// microtask has run, all of those before the next tick.
+JS_EXTERN int JS_EnqueueTick(JSContext *ctx, JSJobFunc *job_func,
+                             int argc, JSValueConst *argv);
 
 JS_EXTERN bool JS_IsJobPending(JSRuntime *rt);
 JS_EXTERN JSContext *JS_GetPendingJobContext(JSRuntime *rt);
