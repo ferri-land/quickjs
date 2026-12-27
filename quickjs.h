@@ -1324,6 +1324,11 @@ JS_EXTERN JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj,
 JS_EXTERN JSValue JS_NewUint8Array(JSContext *ctx, uint8_t *buf, size_t len,
                                    JSReallocArrayBufferDataFunc *realloc_func,
                                    void *opaque, bool is_shared);
+// A Uint8Array that inherits from 'proto', over 'len' bytes of an ArrayBuffer
+// of either kind. SIZE_MAX is all from 'offset' on, however it is resized.
+JS_EXTERN JSValue JS_NewUint8ArrayView(JSContext *ctx, JSValueConst proto,
+                                       JSValueConst buffer, size_t offset,
+                                       size_t len);
 /* returns -1 if not a typed array otherwise return a JSTypedArrayEnum value */
 JS_EXTERN int JS_GetTypedArrayType(JSValueConst obj);
 JS_EXTERN JSValue JS_NewUint8ArrayCopy(JSContext *ctx, const uint8_t *buf, size_t len);

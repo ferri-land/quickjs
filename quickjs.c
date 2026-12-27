@@ -64517,6 +64517,35 @@ static JSValue js_new_uint8array(JSContext *ctx, JSValue buffer)
     return obj;
 }
 
+JSValue JS_NewUint8ArrayView(JSContext *ctx, JSValueConst proto,
+                             JSValueConst buffer, size_t offset, size_t len)
+{
+    JSArrayBuffer *abuf = js_get_array_buffer(ctx, buffer);
+    bool track_rab = false;
+    JSValue obj;
+
+    if (!abuf)
+        return JS_EXCEPTION;
+    if (abuf->detached)
+        return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
+    if (offset > abuf->byte_length)
+        return JS_ThrowRangeError(ctx, "invalid offset");
+    if (len == SIZE_MAX) {
+        track_rab = array_buffer_is_resizable(abuf);
+        len = abuf->byte_length - offset;
+    } else if (len > abuf->byte_length - offset) {
+        return JS_ThrowRangeError(ctx, "invalid length");
+    }
+    obj = JS_NewObjectProtoClass(ctx, proto, JS_CLASS_UINT8_ARRAY);
+    if (JS_IsException(obj))
+        return obj;
+    if (typed_array_init(ctx, obj, js_dup(buffer), offset, len, track_rab)) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+    return obj;
+}
+
 JSValue JS_NewUint8Array(JSContext *ctx, uint8_t *buf, size_t len,
                          JSReallocArrayBufferDataFunc *realloc_func,
                          void *opaque, bool is_shared)

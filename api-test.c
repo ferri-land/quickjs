@@ -3360,6 +3360,39 @@ static void request_halt(void)
     }
 }
 
+static void uint8array_view(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue proto = eval(ctx, "Object.create(Uint8Array.prototype)");
+    JSValue buffer = eval(ctx, "new ArrayBuffer(4, { maxByteLength: 8 })");
+    JSValue global = JS_GetGlobalObject(ctx), view, ret;
+
+    view = JS_NewUint8ArrayView(ctx, proto, buffer, 1, SIZE_MAX);
+    assert(JS_IsLengthTracking(view));
+    JS_SetPropertyStr(ctx, global, "proto", proto);
+    JS_SetPropertyStr(ctx, global, "buffer", JS_DupValue(ctx, buffer));
+    JS_SetPropertyStr(ctx, global, "all", view);
+    JS_SetPropertyStr(ctx, global, "part",
+                      JS_NewUint8ArrayView(ctx, proto, buffer, 1, 2));
+    ret = eval(ctx, "buffer.resize(8); all.length === 7 && part.length === 2 && "
+                    "Object.getPrototypeOf(part) === proto && part.byteOffset === 1");
+    assert(JS_IsBool(ret) && JS_VALUE_GET_BOOL(ret));
+    assert(JS_IsException(JS_NewUint8ArrayView(ctx, proto, buffer, 9, SIZE_MAX)));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    assert(JS_IsException(JS_NewUint8ArrayView(ctx, proto, buffer, 8, 1)));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    assert(JS_IsException(JS_NewUint8ArrayView(ctx, proto, global, 0, 0)));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_DetachArrayBuffer(ctx, buffer);
+    assert(JS_IsException(JS_NewUint8ArrayView(ctx, proto, buffer, 0, SIZE_MAX)));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, buffer);
+    JS_FreeValue(ctx, global);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -3421,5 +3454,6 @@ int main(void)
     embedder_clocks();
     collections();
     request_halt();
+    uint8array_view();
     return 0;
 }
