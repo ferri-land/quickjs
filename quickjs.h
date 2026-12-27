@@ -547,6 +547,12 @@ JS_EXTERN JSValue JS_NewNativeFunction(JSContext *ctx, JSNativeFunction *func,
                                        const char *name, size_t name_len,
                                        int length,
                                        int data_len, JSValueConst *data);
+// Gives a function of the host's that has no name, and that nothing else has
+// yet, that of the property it is about to be, as script does with what it
+// defines. 'flags' is JS_PROP_HAS_GET or JS_PROP_HAS_SET for an accessor's.
+// Leaves every other value as it is. Returns < 0 in case of exception.
+JS_EXTERN int JS_NameFunction(JSContext *ctx, JSValueConst func, JSAtom name,
+                              int flags);
 // The function that is being called, for one of the kinds above to know itself.
 JS_EXTERN JSValueConst JS_GetCurrentFunction(JSContext *ctx);
 // its values, for writing too, or NULL if it is no such function
@@ -1677,6 +1683,13 @@ typedef struct JSStackFrameInfo {
 // than looking, and nothing that a script does to Error changes it.
 JS_EXTERN int JS_GetStackFrames(JSContext *ctx, JSStackFrameInfo *frames,
                                 int max);
+// The same frames, and native ones, as the stack of an Error has them: up to
+// 'max' after the innermost 'skip', to be given back with js_free(). For what
+// is told to have failed when nothing of it runs anymore.
+JS_EXTERN char *JS_GetStackText(JSContext *ctx, int skip, int max,
+                                size_t *plen);
+// The name that a stack has for a function, or NULL. Runs no getter.
+JS_EXTERN const char *JS_GetFunctionName(JSContext *ctx, JSValueConst func);
 
 /* only exported for os.Worker() */
 JS_EXTERN JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels);

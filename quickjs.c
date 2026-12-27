@@ -9047,29 +9047,122 @@ static JSStackFrame *js_async_caller_frame(JSStackFrame *sf)
     return &s->func_state.frame;
 }
 
+/* the frames that run and, after the last, the async functions that await it */
+typedef struct JSFrameWalk {
+    JSStackFrame *next;
+    JSStackFrame *sf_async;
+    bool in_async;
+    bool is_async; /* the frame that was answered isn't on the stack itself */
+} JSFrameWalk;
+
+static JSStackFrame *js_next_frame(JSFrameWalk *w)
+{
+    JSStackFrame *sf = w->next;
+
+    if (!sf)
+        return NULL;
+    w->is_async = w->in_async;
+    if (w->in_async) {
+        w->next = js_async_caller_frame(sf);
+    } else {
+        if (js_is_async_function_frame(sf))
+            w->sf_async = sf;
+        w->next = sf->prev_frame;
+        if (!w->next && w->sf_async) {
+            w->next = js_async_caller_frame(w->sf_async);
+            w->in_async = true;
+        }
+    }
+    return sf;
+}
+
+/* returns whether it is the last one to be shown */
+static bool dbuf_put_frame(JSContext *ctx, DynBuf *dbuf, JSStackFrame *sf,
+                           bool is_async)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+    JSFunctionBytecode *b = NULL;
+    const char *name, *file;
+    char buf[2 * 13];
+    int line, col;
+    size_t n;
+
+    if (js_class_has_bytecode(p->class_id))
+        b = p->u.func.function_bytecode;
+    /* UTF-8 encoded if needed */
+    name = get_func_name(ctx, sf->cur_func);
+    dbuf_putstr(dbuf, is_async ? "    at async " : "    at ");
+    dbuf_putstr(dbuf, name && *name ? name : "<anonymous>");
+    JS_FreeCString(ctx, name);
+    if (b && sf->cur_pc) {
+        line = find_line_num(ctx, b, sf->cur_pc - b->byte_code_buf - 1, &col);
+        file = b->filename ? JS_AtomToCString(ctx, b->filename) : NULL;
+        dbuf_putstr(dbuf, " (");
+        dbuf_putstr(dbuf, file ? file : "<null>");
+        JS_FreeCString(ctx, file);
+        if (line != -1) {
+            buf[0] = ':';
+            n = 1 + i32toa(buf + 1, line);
+            buf[n++] = ':';
+            n += i32toa(buf + n, col);
+            dbuf_put(dbuf, (const uint8_t *)buf, n);
+        }
+        dbuf_putstr(dbuf, ")\n");
+    } else if (b) {
+        // FIXME(bnoordhuis) Missing `sf->cur_pc = pc` in bytecode
+        // handler in JS_CallInternal. Almost never user observable
+        // except with intercepting JS proxies that throw exceptions.
+        dbuf_putstr(dbuf, " (missing)\n");
+    } else {
+        dbuf_putstr(dbuf, " (native)\n");
+    }
+    return b && b->backtrace_barrier;
+}
+
+char *JS_GetStackText(JSContext *ctx, int skip, int max, size_t *plen)
+{
+    JSFrameWalk walk = { ctx->rt->current_stack_frame };
+    JSStackFrame *sf;
+    DynBuf dbuf;
+
+    js_dbuf_init(ctx, &dbuf);
+    dbuf_claim(&dbuf, 256); /* a failure shows below */
+    while (max > 0 && (sf = js_next_frame(&walk)) != NULL) {
+        if (skip > 0) {
+            skip--;
+            continue;
+        }
+        max--;
+        if (dbuf_put_frame(ctx, &dbuf, sf, walk.is_async))
+            break;
+    }
+    if (dbuf.size > 0)
+        dbuf.size--; /* the last newline */
+    *plen = dbuf.size;
+    dbuf_putc(&dbuf, '\0');
+    if (dbuf_error(&dbuf)) {
+        dbuf_free(&dbuf);
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
+    return (char *)dbuf.buf;
+}
+
+const char *JS_GetFunctionName(JSContext *ctx, JSValueConst func)
+{
+    return JS_IsObject(func) ? get_func_name(ctx, func) : NULL;
+}
+
 int JS_GetStackFrames(JSContext *ctx, JSStackFrameInfo *frames, int max)
 {
-    JSStackFrame *sf, *sf_next, *sf_async = NULL;
+    JSFrameWalk walk = { ctx->rt->current_stack_frame };
+    JSStackFrame *sf;
     JSFunctionBytecode *b;
     JSStackFrameInfo *info;
     JSObject *p;
-    bool in_async = false, is_async;
     int n = 0;
 
-    // the same way through the frames as in build_backtrace()
-    for (sf = ctx->rt->current_stack_frame; sf != NULL && n < max; sf = sf_next) {
-        is_async = in_async;
-        if (in_async) {
-            sf_next = js_async_caller_frame(sf);
-        } else {
-            if (js_is_async_function_frame(sf))
-                sf_async = sf;
-            sf_next = sf->prev_frame;
-            if (!sf_next && sf_async) {
-                sf_next = js_async_caller_frame(sf_async);
-                in_async = true;
-            }
-        }
+    while (n < max && (sf = js_next_frame(&walk)) != NULL) {
         p = JS_VALUE_GET_OBJ(sf->cur_func);
         if (!js_class_has_bytecode(p->class_id))
             continue;
@@ -9080,7 +9173,7 @@ int JS_GetStackFrames(JSContext *ctx, JSStackFrameInfo *frames, int max)
             info->func_name = b->func_name;
             info->line = find_line_num(ctx, b, sf->cur_pc - b->byte_code_buf - 1,
                                        &info->column);
-            info->is_async = is_async;
+            info->is_async = walk.is_async;
         }
         if (b->backtrace_barrier)
             break;
@@ -9120,15 +9213,12 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                             JSValueConst filter_func, const char *filename,
                             int line_num, int col_num, int backtrace_flags)
 {
-    JSStackFrame *sf, *sf_start, *sf_next, *sf_async;
+    JSStackFrame *sf, *sf_start;
+    JSFrameWalk walk = { NULL };
     JSValue stack, prepare, saved_exception, error_obj;
     DynBuf dbuf;
-    const char *func_name_str;
-    const char *str1;
     JSObject *p;
-    JSFunctionBytecode *b;
     bool backtrace_barrier, has_prepare, has_filter_func;
-    bool is_async, in_async;
     JSRuntime *rt;
     JSCallSiteData csd[64];
     uint32_t i;
@@ -9211,71 +9301,20 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
 
     // find async functions that are awaiting the outermost async function's
     // promise; don't run JS code here, it can change the promise graph
-    sf_async = NULL;
-    in_async = false;
-    for (sf = sf_start; sf != NULL && i < stack_trace_limit; sf = sf_next) {
-        is_async = in_async;
-        if (in_async) {
-            sf_next = js_async_caller_frame(sf);
-        } else {
-            if (js_is_async_function_frame(sf))
-                sf_async = sf;
-            sf_next = sf->prev_frame;
-            if (!sf_next && sf_async) {
-                sf_next = js_async_caller_frame(sf_async);
-                in_async = true;
-            }
-        }
-
+    walk.next = sf_start;
+    while (i < stack_trace_limit && (sf = js_next_frame(&walk)) != NULL) {
         if (backtrace_flags & JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL) {
             backtrace_flags &= ~JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL;
             continue;
         }
 
-        p = JS_VALUE_GET_OBJ(sf->cur_func);
-        b = NULL;
-        backtrace_barrier = false;
-
-        if (js_class_has_bytecode(p->class_id)) {
-            b = p->u.func.function_bytecode;
-            backtrace_barrier = b->backtrace_barrier;
-        }
-
         if (has_prepare) {
+            p = JS_VALUE_GET_OBJ(sf->cur_func);
+            backtrace_barrier = js_class_has_bytecode(p->class_id) &&
+                p->u.func.function_bytecode->backtrace_barrier;
             js_new_callsite_data(ctx, &csd[i], sf);
         } else {
-            /* func_name_str is UTF-8 encoded if needed */
-            func_name_str = get_func_name(ctx, sf->cur_func);
-            if (!func_name_str || func_name_str[0] == '\0')
-                str1 = "<anonymous>";
-            else
-                str1 = func_name_str;
-            dbuf_putstr(&dbuf, is_async ? "    at async " : "    at ");
-            dbuf_putstr(&dbuf, str1);
-            JS_FreeCString(ctx, func_name_str);
-
-            if (b && sf->cur_pc) {
-                const char *atom_str;
-                int line_num1, col_num1;
-                uint32_t pc;
-
-                pc = sf->cur_pc - b->byte_code_buf - 1;
-                line_num1 = find_line_num(ctx, b, pc, &col_num1);
-                atom_str = b->filename ? JS_AtomToCString(ctx, b->filename) : NULL;
-                dbuf_printf(&dbuf, " (%s", atom_str ? atom_str : "<null>");
-                JS_FreeCString(ctx, atom_str);
-                if (line_num1 != -1)
-                    dbuf_printf(&dbuf, ":%d:%d", line_num1, col_num1);
-                dbuf_putc(&dbuf, ')');
-            } else if (b) {
-                // FIXME(bnoordhuis) Missing `sf->cur_pc = pc` in bytecode
-                // handler in JS_CallInternal. Almost never user observable
-                // except with intercepting JS proxies that throw exceptions.
-                dbuf_printf(&dbuf, " (missing)");
-            } else {
-                dbuf_printf(&dbuf, " (native)");
-            }
-            dbuf_putc(&dbuf, '\n');
+            backtrace_barrier = dbuf_put_frame(ctx, &dbuf, sf, walk.is_async);
         }
         i++;
 
@@ -58687,6 +58726,42 @@ static JSValue js_new_hidden_capability(JSContext *ctx,
 JSValue JS_NewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs)
 {
     return js_new_promise_capability(ctx, resolving_funcs, JS_UNDEFINED);
+}
+
+int JS_NameFunction(JSContext *ctx, JSValueConst func, JSAtom name, int flags)
+{
+    JSProperty *pr;
+    JSShapeProperty *prs;
+    JSValue name_str;
+    JSObject *p;
+
+    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT)
+        return 0;
+    p = JS_VALUE_GET_OBJ(func);
+    if (p->class_id != JS_CLASS_C_FUNCTION_DATA &&
+        !(p->class_id >= JS_CLASS_INIT_COUNT &&
+          ctx->rt->class_array[p->class_id].call))
+        return 0;
+    if (JS_REF_COUNT(p) != 1 || !p->extensible)
+        return 0;
+    prs = find_own_property(&pr, p, JS_ATOM_name);
+    if (prs && ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL ||
+                JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_STRING ||
+                JS_VALUE_GET_STRING(pr->u.value)->len != 0))
+        return 0;
+    name_str = js_get_function_name(ctx, name);
+    if (flags & JS_PROP_HAS_GET)
+        name_str = JS_ConcatString3(ctx, "get ", name_str, "");
+    else if (flags & JS_PROP_HAS_SET)
+        name_str = JS_ConcatString3(ctx, "set ", name_str, "");
+    if (JS_IsException(name_str))
+        return -1;
+    if (prs) {
+        set_value(ctx, &pr->u.value, name_str);
+        return 0;
+    }
+    return JS_DefinePropertyValue(ctx, unsafe_unconst(func), JS_ATOM_name, name_str,
+                                  JS_PROP_CONFIGURABLE);
 }
 
 JSValueConst JS_GetCurrentFunction(JSContext *ctx)
