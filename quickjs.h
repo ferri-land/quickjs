@@ -535,6 +535,21 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
    promise. Only allowed with JS_EVAL_TYPE_GLOBAL */
 #define JS_EVAL_FLAG_ASYNC (1 << 7)
 
+// A function for hosts whose own have more to them than C's: 'opaque' is given
+// back as it is, and the values of 'data' are kept, and followed by the
+// collector, for as long as the function lives. 'this_val' is new.target where
+// 'is_new'. At least 'length' arguments can be read, of which 'argc' were passed.
+typedef JSValue JSNativeFunction(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv, bool is_new,
+                                 void *opaque, int data_len, JSValue *data);
+JS_EXTERN JSValue JS_NewNativeFunction(JSContext *ctx, JSNativeFunction *func,
+                                       void *opaque,
+                                       const char *name, size_t name_len,
+                                       int length,
+                                       int data_len, JSValueConst *data);
+// its values, for writing too, or NULL if it is no such function
+JS_EXTERN JSValue *JS_GetNativeFunctionData(JSValueConst func_obj, int *plen);
+
 typedef JSValue JSCFunction(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 typedef JSValue JSCFunctionMagic(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
 typedef JSValue JSCFunctionData(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValueConst *func_data);

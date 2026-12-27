@@ -1508,6 +1508,7 @@ static __exception int perform_promise_then(JSContext *ctx,
                                             JSValueConst *cap_resolving_funcs);
 static JSValue js_promise_resolve(JSContext *ctx, JSValueConst this_val,
                                   int argc, JSValueConst *argv, int magic);
+static JSShape *js_get_function_shape(JSContext *ctx, bool has_prototype);
 static JSValue js_promise_new_internal(JSContext *ctx);
 static JSValue js_promise_settle(JSContext *ctx, JSValueConst *resolving_funcs,
                                  JSValueConst value, bool is_reject);
@@ -7221,8 +7222,28 @@ JSValue JS_NewCFunction2(JSContext *ctx, JSCFunction *func,
                             ctx->function_proto, 0);
 }
 
+/* A function of 'class_id' with nothing but a length and a name, which it has
+   as js_new_function_object() gives them, all at once. */
+static JSValue js_new_plain_function(JSContext *ctx, JSClassID class_id,
+                                     JSAtom name, int length)
+{
+    JSProperty prop[2];
+    JSShape *sh;
+
+    sh = js_get_function_shape(ctx, false);
+    if (unlikely(!sh))
+        return JS_EXCEPTION;
+    prop[0].u.value = js_int32(length);
+    prop[1].u.value = JS_AtomToString(ctx, name);
+    if (JS_IsException(prop[1].u.value))
+        return JS_EXCEPTION;
+    return JS_NewObjectFromShape(ctx, js_dup_shape(sh), class_id, prop);
+}
+
 typedef struct JSCFunctionDataRecord {
-    JSCFunctionData *func;
+    JSCFunctionData *func; /* NULL if native_func is there */
+    JSNativeFunction *native_func;
+    void *opaque;
     uint8_t length;
     uint8_t data_len;
     uint16_t magic;
@@ -7273,6 +7294,8 @@ static JSValue js_call_c_function_data(JSContext *ctx, JSValueConst func_obj,
         return JS_EXCEPTION; // can't really happen
     arg_buf = argv;
     arg_count = s->length;
+    if (js_check_stack_overflow(rt, 0))
+        return JS_ThrowStackOverflow(ctx);
     if (unlikely(argc < arg_count)) {
         stack_size = arg_count * sizeof(arg_buf[0]);
         if (js_check_stack_overflow(rt, stack_size))
@@ -7291,9 +7314,52 @@ static JSValue js_call_c_function_data(JSContext *ctx, JSValueConst func_obj,
     sf->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
-    ret = s->func(ctx, this_val, argc, arg_buf, s->magic, vc(s->data));
+    if (s->native_func)
+        ret = s->native_func(ctx, this_val, argc, arg_buf,
+                             (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0,
+                             s->opaque, s->data_len, s->data);
+    else
+        ret = s->func(ctx, this_val, argc, arg_buf, s->magic, vc(s->data));
     rt->current_stack_frame = sf->prev_frame;
     return ret;
+}
+
+static JSValue js_new_function_with_data(JSContext *ctx, const char *name,
+                                         size_t name_len, int length,
+                                         int data_len, JSValueConst *data,
+                                         JSCFunctionDataRecord **ps)
+{
+    JSCFunctionDataRecord *s;
+    JSAtom name_atom = JS_ATOM_empty_string;
+    JSValue func_obj;
+    int i;
+
+    if (name_len > 0) {
+        name_atom = JS_NewAtomLen(ctx, name, name_len);
+        if (name_atom == JS_ATOM_NULL)
+            return JS_EXCEPTION;
+    }
+    func_obj = js_new_plain_function(ctx, JS_CLASS_C_FUNCTION_DATA, name_atom,
+                                     length);
+    JS_FreeAtom(ctx, name_atom);
+    if (JS_IsException(func_obj))
+        return func_obj;
+    s = js_malloc(ctx, sizeof(*s) + data_len * sizeof(JSValue));
+    if (!s) {
+        JS_FreeValue(ctx, func_obj);
+        return JS_EXCEPTION;
+    }
+    s->func = NULL;
+    s->native_func = NULL;
+    s->opaque = NULL;
+    s->length = length;
+    s->data_len = data_len;
+    s->magic = 0;
+    for(i = 0; i < data_len; i++)
+        s->data[i] = js_dup(data[i]);
+    JS_SetOpaqueInternal(func_obj, s);
+    *ps = s;
+    return func_obj;
 }
 
 JSValue JS_NewCFunctionData2(JSContext *ctx, JSCFunctionData *func,
@@ -7302,37 +7368,41 @@ JSValue JS_NewCFunctionData2(JSContext *ctx, JSCFunctionData *func,
                              JSValueConst *data)
 {
     JSCFunctionDataRecord *s;
-    JSAtom name_atom;
     JSValue func_obj;
-    int i;
 
-    func_obj = JS_NewObjectProtoClass(ctx, ctx->function_proto,
-                                      JS_CLASS_C_FUNCTION_DATA);
-    if (JS_IsException(func_obj))
-        return func_obj;
-    s = js_malloc(ctx, sizeof(*s) + data_len * sizeof(JSValue));
-    if (!s) {
-        JS_FreeValue(ctx, func_obj);
-        return JS_EXCEPTION;
+    func_obj = js_new_function_with_data(ctx, name, name ? strlen(name) : 0,
+                                         length, data_len, data, &s);
+    if (!JS_IsException(func_obj)) {
+        s->func = func;
+        s->magic = magic;
     }
-    s->func = func;
-    s->length = length;
-    s->data_len = data_len;
-    s->magic = magic;
-    for(i = 0; i < data_len; i++)
-        s->data[i] = js_dup(data[i]);
-    JS_SetOpaqueInternal(func_obj, s);
-    name_atom = JS_ATOM_empty_string;
-    if (name && *name) {
-        name_atom = JS_NewAtom(ctx, name);
-        if (name_atom == JS_ATOM_NULL) {
-            JS_FreeValue(ctx, func_obj);
-            return JS_EXCEPTION;
-        }
-    }
-    js_function_set_properties(ctx, func_obj, name_atom, length);
-    JS_FreeAtom(ctx, name_atom);
     return func_obj;
+}
+
+JSValue JS_NewNativeFunction(JSContext *ctx, JSNativeFunction *func,
+                             void *opaque, const char *name, size_t name_len,
+                             int length, int data_len, JSValueConst *data)
+{
+    JSCFunctionDataRecord *s;
+    JSValue func_obj;
+
+    func_obj = js_new_function_with_data(ctx, name, name_len, length, data_len,
+                                         data, &s);
+    if (!JS_IsException(func_obj)) {
+        s->native_func = func;
+        s->opaque = opaque;
+    }
+    return func_obj;
+}
+
+JSValue *JS_GetNativeFunctionData(JSValueConst func_obj, int *plen)
+{
+    JSCFunctionDataRecord *s = JS_GetOpaque(func_obj, JS_CLASS_C_FUNCTION_DATA);
+
+    if (!s || !s->native_func)
+        return NULL;
+    *plen = s->data_len;
+    return s->data;
 }
 
 JSValue JS_NewCFunctionData(JSContext *ctx, JSCFunctionData *func,
@@ -7431,8 +7501,14 @@ JSValue JS_NewCClosure(JSContext *ctx, JSCClosure *func, const char *name,
     JSAtom name_atom;
     JSValue func_obj;
 
-    func_obj = JS_NewObjectProtoClass(ctx, ctx->function_proto,
-        JS_CLASS_C_CLOSURE);
+    name_atom = JS_ATOM_empty_string;
+    if (name && *name) {
+        name_atom = JS_NewAtom(ctx, name);
+        if (name_atom == JS_ATOM_NULL)
+            return JS_EXCEPTION;
+    }
+    func_obj = js_new_plain_function(ctx, JS_CLASS_C_CLOSURE, name_atom, length);
+    JS_FreeAtom(ctx, name_atom);
     if (JS_IsException(func_obj))
         return func_obj;
     s = js_malloc(ctx, sizeof(*s));
@@ -7446,16 +7522,6 @@ JSValue JS_NewCClosure(JSContext *ctx, JSCClosure *func, const char *name,
     s->opaque = opaque;
     s->opaque_finalize = opaque_finalize;
     JS_SetOpaqueInternal(func_obj, s);
-    name_atom = JS_ATOM_empty_string;
-    if (name && *name) {
-        name_atom = JS_NewAtom(ctx, name);
-        if (name_atom == JS_ATOM_NULL) {
-            JS_FreeValue(ctx, func_obj);
-            return JS_EXCEPTION;
-        }
-    }
-    js_function_set_properties(ctx, func_obj, name_atom, length);
-    JS_FreeAtom(ctx, name_atom);
     return func_obj;
 }
 
@@ -18451,28 +18517,35 @@ static const uint16_t func_kind_to_class_id[] = {
     [JS_FUNC_ASYNC_GENERATOR] = JS_CLASS_ASYNC_GENERATOR_FUNCTION,
 };
 
-/* What js_closure() makes of an ordinary function, all at once. A 'prototype'
-   is delayed to avoid creating cycles for every javascript function: the
-   object is created on the fly when first accessed. */
-static JSValue js_new_function_object(JSContext *ctx, JSFunctionBytecode *b,
-                                      JSAtom name)
+/* the shape of a function that is made whole, held by the context */
+static JSShape *js_get_function_shape(JSContext *ctx, bool has_prototype)
 {
     static const JSShapeProperty props[3] = {
         { .atom = JS_ATOM_length, .flags = JS_PROP_CONFIGURABLE },
         { .atom = JS_ATOM_name, .flags = JS_PROP_CONFIGURABLE },
         { .atom = JS_ATOM_prototype, .flags = JS_PROP_WRITABLE | JS_PROP_AUTOINIT },
     };
+    JSShape **psh = &ctx->func_shapes[has_prototype];
+
+    if (unlikely(!*psh))
+        *psh = js_new_shape_with2(ctx, JS_VALUE_GET_OBJ(ctx->function_proto),
+                                  2 + has_prototype, props);
+    return *psh;
+}
+
+/* What js_closure() makes of an ordinary function, all at once. A 'prototype'
+   is delayed to avoid creating cycles for every javascript function: the
+   object is created on the fly when first accessed. */
+static JSValue js_new_function_object(JSContext *ctx, JSFunctionBytecode *b,
+                                      JSAtom name)
+{
     JSProperty prop[3];
-    JSShape **psh;
+    JSShape *sh;
     JSValue obj;
 
-    psh = &ctx->func_shapes[b->has_prototype];
-    if (unlikely(!*psh)) {
-        *psh = js_new_shape_with2(ctx, JS_VALUE_GET_OBJ(ctx->function_proto),
-                                  2 + b->has_prototype, props);
-        if (!*psh)
-            return JS_EXCEPTION;
-    }
+    sh = js_get_function_shape(ctx, b->has_prototype);
+    if (unlikely(!sh))
+        return JS_EXCEPTION;
     prop[0].u.value = js_int32(b->defined_arg_count);
     prop[1].u.value = JS_AtomToString(ctx, name);
     if (JS_IsException(prop[1].u.value))
@@ -18482,7 +18555,7 @@ static JSValue js_new_function_object(JSContext *ctx, JSFunctionBytecode *b,
             JS_AUTOINIT_ID_PROTOTYPE;
         prop[2].u.init.opaque = NULL;
     }
-    obj = JS_NewObjectFromShape(ctx, js_dup_shape(*psh),
+    obj = JS_NewObjectFromShape(ctx, js_dup_shape(sh),
                                 JS_CLASS_BYTECODE_FUNCTION, prop);
     if (!JS_IsException(obj)) {
         JS_VALUE_GET_OBJ(obj)->u.func.var_refs = NULL;
@@ -57558,8 +57631,8 @@ static int js_create_resolving_functions(JSContext *ctx,
     sr->already_resolved = false; /* must be shared between the two functions */
     ret = 0;
     for(i = 0; i < 2; i++) {
-        obj = JS_NewObjectProtoClass(ctx, ctx->function_proto,
-                                     JS_CLASS_PROMISE_RESOLVE_FUNCTION + i);
+        obj = js_new_plain_function(ctx, JS_CLASS_PROMISE_RESOLVE_FUNCTION + i,
+                                    JS_ATOM_empty_string, 1);
         if (JS_IsException(obj))
             goto fail;
         s = js_malloc(ctx, sizeof(*s));
@@ -57575,7 +57648,6 @@ static int js_create_resolving_functions(JSContext *ctx,
         s->presolved = sr;
         s->promise = js_dup(promise);
         JS_SetOpaqueInternal(obj, s);
-        js_function_set_properties(ctx, obj, JS_ATOM_empty_string, 1);
         resolving_funcs[i] = obj;
     }
     js_promise_resolve_function_free_resolved(ctx->rt, sr);
