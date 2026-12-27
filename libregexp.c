@@ -2907,14 +2907,14 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
         no_match:
             for(;;) {
                 REExecStateEnum type;
-                if (bp == s->stack_buf)
-                    return 0;
                 /* undo the modifications to capture[] */
                 while (sp > bp) {
                     capture[sp[-2].val] = sp[-1].ptr;
                     sp -= 2;
                 }
-                
+                if (bp == s->stack_buf)
+                    return 0;
+
                 pc = sp[-3].ptr;
                 cptr = sp[-2].ptr;
                 type = sp[-1].bp.type;
@@ -3377,6 +3377,187 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
     }
 }
 
+/* what a match has to begin with */
+typedef enum {
+    RE_FIRST_ANY,     /* nothing in particular */
+    RE_FIRST_START,   /* the start of the text */
+    RE_FIRST_CHAR,
+    RE_FIRST_LETTER,  /* of ASCII, of either case */
+    RE_FIRST_SET,     /* one of several of Latin-1 */
+} REFirstEnum;
+
+typedef struct {
+    REFirstEnum type;
+    uint32_t c;
+    uint8_t set[256 / 8];
+} REFirst;
+
+static void lre_set_add(uint8_t *set, uint32_t low, uint32_t high)
+{
+    for (; low <= high && low <= 0xff; low++)
+        set[low >> 3] |= 1 << (low & 7);
+}
+
+/* Adds what can come first from 'pc' on. False if that may be anything, or
+   nothing: a match need not begin with a character. */
+static bool lre_collect_first(uint8_t *set, const uint8_t *pc, int *psteps)
+{
+    uint32_t c;
+    int i, n;
+
+    while (--*psteps >= 0) {
+        switch (*pc) {
+        case REOP_save_start:
+        case REOP_save_end:
+            pc += 2;
+            break;
+        case REOP_save_reset:
+            pc += 3;
+            break;
+        case REOP_goto:
+            pc += 5 + (int)get_u32(pc + 1);
+            break;
+        case REOP_split_goto_first:
+        case REOP_split_next_first:
+            if (!lre_collect_first(set, pc + 5 + (int)get_u32(pc + 1), psteps))
+                return false;
+            pc += 5;
+            break;
+        case REOP_char:
+            c = get_u16(pc + 1);
+            lre_set_add(set, c, c);
+            return true;
+        case REOP_char_i:
+            c = get_u16(pc + 1) | 0x20;
+            if (c < 'a' || c > 'z')
+                return false;
+            lre_set_add(set, c, c);
+            lre_set_add(set, c & ~0x20, c & ~0x20);
+            return true;
+        case REOP_range:
+            n = get_u16(pc + 1);
+            for (i = 0; i < n; i++)
+                lre_set_add(set, get_u16(pc + 3 + 4 * i), get_u16(pc + 5 + 4 * i));
+            return true;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+/* Only what the first instructions tell, as this is found out each time. */
+static void lre_get_first(REFirst *f, const REExecContext *s, const uint8_t *pc)
+{
+    f->type = RE_FIRST_ANY;
+    for (;;) {
+        switch (*pc) {
+        case REOP_save_start:
+            pc += 2;
+            continue;
+        case REOP_save_reset:
+            pc += 3;
+            continue;
+        case REOP_line_start:
+            f->type = RE_FIRST_START;
+            return;
+        case REOP_char:
+            f->c = get_u16(pc + 1);
+            /* half a character may be found in the middle of one */
+            if (s->cbuf_type != 2 || !is_surrogate(f->c))
+                f->type = RE_FIRST_CHAR;
+            return;
+        case REOP_char_i:
+            /* beyond Latin-1 there are more that fold to a letter */
+            f->c = get_u16(pc + 1) | 0x20;
+            if (s->cbuf_type == 0 && f->c >= 'a' && f->c <= 'z')
+                f->type = RE_FIRST_LETTER;
+            return;
+        case REOP_range:
+        case REOP_split_goto_first:
+        case REOP_split_next_first:
+            if (s->cbuf_type == 0) {
+                int steps = 32;
+                memset(f->set, 0, sizeof(f->set));
+                if (lre_collect_first(f->set, pc, &steps))
+                    f->type = RE_FIRST_SET;
+            }
+            return;
+        default:
+            return;
+        }
+    }
+}
+
+/* the next place where a match can begin, or NULL if there is none */
+static const uint8_t *lre_find_first(const REFirst *f, const REExecContext *s,
+                                     const uint8_t *cptr)
+{
+    const uint8_t *end = s->cbuf_end;
+
+    switch (f->type) {
+    case RE_FIRST_CHAR:
+        if (s->cbuf_type == 0) {
+            if (f->c > 0xff || cptr >= end)
+                return NULL;
+            return memchr(cptr, f->c, end - cptr);
+        }
+        for (; cptr < end; cptr += 2) {
+            if (*(const uint16_t *)cptr == f->c)
+                return cptr;
+        }
+        return NULL;
+    case RE_FIRST_LETTER:
+        for (; cptr < end; cptr++) {
+            if ((*cptr | 0x20) == (int)f->c)
+                return cptr;
+        }
+        return NULL;
+    case RE_FIRST_SET:
+        for (; cptr < end; cptr++) {
+            if (f->set[*cptr >> 3] & (1 << (*cptr & 7)))
+                return cptr;
+        }
+        return NULL;
+    default:
+        return cptr;
+    }
+}
+
+/* Runs the expression at each place where it can match, instead of having the
+   loop that the bytecode begins with go over every character. */
+static int lre_exec_search(REExecContext *s, uint8_t **capture,
+                           const uint8_t *pc, const uint8_t *cptr)
+{
+    const uint8_t *body = pc + 5 + 1 + 5;
+    REFirst first;
+    int ret;
+
+    if (pc[0] != REOP_split_goto_first || pc[5] != REOP_any ||
+        pc[6] != REOP_goto || get_u32(pc + 1) != 1 + 5 ||
+        get_u32(pc + 7) != (uint32_t)-(5 + 1 + 5))
+        return lre_exec_backtrack(s, capture, pc, cptr); /* sticky */
+    lre_get_first(&first, s, body);
+    if (first.type == RE_FIRST_ANY)
+        return lre_exec_backtrack(s, capture, pc, cptr);
+    if (first.type == RE_FIRST_START) {
+        if (cptr != s->cbuf)
+            return 0;
+        return lre_exec_backtrack(s, capture, body, cptr);
+    }
+    for (;;) {
+        cptr = lre_find_first(&first, s, cptr);
+        if (!cptr)
+            return 0;
+        ret = lre_exec_backtrack(s, capture, body, cptr);
+        if (ret != 0)
+            return ret;
+        if (lre_poll_timeout(s))
+            return LRE_RET_TIMEOUT;
+        cptr += s->cbuf_type ? 2 : 1;
+    }
+}
+
 /* Return 1 if match, 0 if not match or < 0 if error (see LRE_RET_x). cindex is the
    starting position of the match and must be such as 0 <= cindex <=
    clen. */
@@ -3413,7 +3594,7 @@ int lre_exec(uint8_t **capture,
         }
     }
 
-    ret = lre_exec_backtrack(s, capture, bc_buf + RE_HEADER_LEN, cptr);
+    ret = lre_exec_search(s, capture, bc_buf + RE_HEADER_LEN, cptr);
 
     if (s->stack_buf != s->static_stack_buf)
         lre_realloc(s->opaque, s->stack_buf, 0);
