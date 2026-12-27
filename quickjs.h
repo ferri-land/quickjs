@@ -1048,6 +1048,8 @@ JS_EXTERN int JS_ToBigUint64(JSContext *ctx, uint64_t *pres, JSValueConst val);
 JS_EXTERN int JS_ToInt64Ext(JSContext *ctx, int64_t *pres, JSValueConst val);
 
 JS_EXTERN JSValue JS_NewStringLen(JSContext *ctx, const char *str1, size_t len1);
+// The same for a caller that knows the text to be UTF-8, which is not checked.
+JS_EXTERN JSValue JS_NewStringUtf8(JSContext *ctx, const char *buf, size_t buf_len);
 static inline JSValue JS_NewString(JSContext *ctx, const char *str) {
     return JS_NewStringLen(ctx, str, strlen(str));
 }
@@ -1090,6 +1092,16 @@ typedef struct JSStringChars {
     bool is_wide;
 } JSStringChars;
 JS_EXTERN bool JS_GetStringChars(JSValueConst val, JSStringChars *out);
+// JS_ToCStringLen() and JS_AtomToCStringLen() with U+FFFD in the place of half a
+// character, so that what they return is always UTF-8.
+JS_EXTERN const char *JS_ToUtf8Len(JSContext *ctx, size_t *plen, JSValueConst val);
+JS_EXTERN const char *JS_AtomToUtf8Len(JSContext *ctx, size_t *plen, JSAtom atom);
+// How many bytes JS_ToCStringLen() makes of a value, without making them. -1 in
+// case of exception.
+JS_EXTERN int64_t JS_GetUtf8Length(JSContext *ctx, JSValueConst val);
+// A string of 'len' Latin-1 characters that the caller writes to the memory it
+// returns, before anything else is done with *pval. NULL in case of exception.
+JS_EXTERN uint8_t *JS_NewStringRoom(JSContext *ctx, size_t len, JSValue *pval);
 JS_EXTERN void JS_FreeCString(JSContext *ctx, const char *ptr);
 JS_EXTERN void JS_FreeCStringRT(JSRuntime *rt, const char *ptr);
 JS_EXTERN void JS_FreeCStringUTF16(JSContext *ctx, const uint16_t *ptr);
@@ -1191,6 +1203,8 @@ JS_EXTERN JSValue JS_NewProxy(JSContext *ctx, JSValueConst target,
 
 JS_EXTERN JSValue JS_NewDate(JSContext *ctx, double epoch_ms);
 JS_EXTERN bool JS_IsDate(JSValueConst v);
+// Date.now(), whatever a script made of it.
+JS_EXTERN double JS_GetDateNow(JSContext *ctx);
 // What a Number, String, Boolean, Symbol, BigInt or Date object holds, without
 // valueOf(), which a script may replace. Undefined for any other value.
 JS_EXTERN JSValue JS_GetPrimitiveValue(JSContext *ctx, JSValueConst obj);

@@ -199,6 +199,11 @@ static inline uint32_t max_uint32(uint32_t a, uint32_t b)
         return b;
 }
 
+static inline size_t min_size_t(size_t a, size_t b)
+{
+    return a < b ? a : b;
+}
+
 static inline uint32_t min_uint32(uint32_t a, uint32_t b)
 {
     if (a < b)
@@ -1340,27 +1345,134 @@ static inline uint32_t utf8_decode_len(const uint8_t *p, size_t max_len, const u
    - `UTF8_HAS_NON_BMP1`: bit for non-BMP1 code points, needs UTF-16 surrogate pairs
    - `UTF8_HAS_ERRORS`: bit for encoding errors
  */
+/* by eights, of which the last may overlap: most strings are short */
+static inline bool is_ascii_bytes(const uint8_t *p, size_t len)
+{
+    uint64_t v, any = 0;
+    uint32_t first, last;
+    size_t i;
+
+    if (len < 8) {
+        if (len >= 4) {
+            memcpy(&first, p, 4);
+            memcpy(&last, p + len - 4, 4);
+            return !((first | last) & 0x80808080);
+        }
+        return len == 0 || (p[0] | p[len / 2] | p[len - 1]) < 0x80;
+    }
+    for (i = 0; i + 8 < len; i += 8) {
+        memcpy(&v, p + i, 8);
+        any |= v;
+    }
+    memcpy(&v, p + len - 8, 8);
+    return !((any | v) & UINT64_C(0x8080808080808080));
+}
+
+/* the number of ASCII characters from 'p' on, by eights */
+static inline size_t utf8_ascii_run(const uint8_t *p, const uint8_t *p_end)
+{
+    const uint8_t *start = p;
+    uint64_t v;
+
+    while (p_end - p >= 8) {
+        memcpy(&v, p, 8);
+        v &= UINT64_C(0x8080808080808080);
+        if (v) {
+            if (!is_be())
+                p += ctz64(v) >> 3;
+            break;
+        }
+        p += 8;
+    }
+    return p - start;
+}
+
+/* UTF-8 that is known to be valid. 'dest' has room for all of it. */
+static inline void utf8_decode_valid16(uint16_t *dest, const uint8_t *p, const uint8_t *p_end)
+{
+    uint64_t v;
+    uint32_t c;
+    int i;
+
+    while (p < p_end) {
+        c = *p;
+        if (c < 0x80) {
+            if (p_end - p >= 8 && !is_be()) {
+                memcpy(&v, p, 8);
+                v &= UINT64_C(0x8080808080808080);
+                if (!v) {
+                    for (i = 0; i < 8; i++)
+                        dest[i] = p[i];
+                    dest += 8;
+                    p += 8;
+                    continue;
+                }
+            }
+            *dest++ = c;
+            p++;
+        } else if (c < 0xE0) {
+            *dest++ = (c & 0x1F) << 6 | (p[1] & 0x3F);
+            p += 2;
+        } else if (c < 0xF0) {
+            *dest++ = (c & 0x0F) << 12 | (p[1] & 0x3F) << 6 | (p[2] & 0x3F);
+            p += 3;
+        } else {
+            c = (c & 0x07) << 18 | (p[1] & 0x3F) << 12 | (p[2] & 0x3F) << 6 | (p[3] & 0x3F);
+            *dest++ = get_hi_surrogate(c);
+            *dest++ = get_lo_surrogate(c);
+            p += 4;
+        }
+    }
+}
+
+/* The code point of a sequence of two or three bytes that is as it should be,
+   or -1 for utf8_decode_len() to look at. 'p' is at its first byte. */
+static inline int utf8_decode_short(const uint8_t *p, const uint8_t *p_end)
+{
+    uint32_t c = p[0];
+
+    if (c >= 0xC2 && c < 0xE0) {
+        if (p_end - p >= 2 && (p[1] & 0xC0) == 0x80)
+            return (c & 0x1F) << 6 | (p[1] & 0x3F);
+    } else if (c > 0xE0 && c < 0xF0 && c != 0xED) {
+        if (p_end - p >= 3 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80)
+            return (c & 0x0F) << 12 | (p[1] & 0x3F) << 6 | (p[2] & 0x3F);
+    }
+    return -1;
+}
+
 static inline int utf8_scan(const char *buf, size_t buf_len, size_t *plen)
 {
     const uint8_t *p, *p_end, *p_next;
     size_t i, len;
-    int kind;
-    uint8_t cbits;
+    int kind, s;
 
     kind = UTF8_PLAIN_ASCII;
-    cbits = 0;
     len = buf_len;
-    // TODO: handle more than 1 byte at a time
-    for (i = 0; i < buf_len; i++)
-        cbits |= buf[i];
-    if (cbits >= 0x80) {
+    if (!is_ascii_bytes((const uint8_t *)buf, buf_len)) {
         p = (const uint8_t *)buf;
         p_end = p + buf_len;
         kind = UTF8_NON_ASCII;
         len = 0;
         while (p < p_end) {
+            if (*p < 0x80) {
+                i = utf8_ascii_run(p, p_end);
+                if (i == 0)
+                    i = 1;
+                p += i;
+                len += i;
+                continue;
+            }
             len++;
-            if (*p++ >= 0x80) {
+            s = utf8_decode_short(p, p_end);
+            if (likely(s >= 0)) {
+                p += s < 0x800 ? 2 : 3;
+                if (s > 0xFF)
+                    kind |= UTF8_HAS_16BIT;
+                continue;
+            }
+            p++;
+            {
                 /* parse UTF-8 sequence, check for encoding error */
                 uint32_t c = utf8_decode_len(p - 1, p_end - (p - 1), &p_next);
                 if (p_next == p)
@@ -1391,12 +1503,22 @@ static inline int utf8_scan(const char *buf, size_t buf_len, size_t *plen)
 static inline size_t utf8_decode_buf8(uint8_t *dest, size_t dest_len, const char *src, size_t src_len)
 {
     const uint8_t *p, *p_end;
-    size_t i;
+    size_t i, n;
 
     p = (const uint8_t *)src;
     p_end = p + src_len;
     for (i = 0; p < p_end; i++) {
-        uint32_t c = *p++;
+        uint32_t c = *p;
+        if (c < 0x80) {
+            n = utf8_ascii_run(p, p_end);
+            if (n > 0 && i + n <= dest_len) {
+                memcpy(dest + i, p, n);
+                p += n;
+                i += n - 1;
+                continue;
+            }
+        }
+        p++;
         if (c >= 0xC0)
             c = (c << 6) + *p++ - ((0xC0 << 6) + 0x80);
         if (i < dest_len)
@@ -1419,15 +1541,30 @@ static inline size_t utf8_decode_buf8(uint8_t *dest, size_t dest_len, const char
 static inline size_t utf8_decode_buf16(uint16_t *dest, size_t dest_len, const char *src, size_t src_len)
 {
     const uint8_t *p, *p_end;
-    size_t i;
+    size_t i, j, n;
+    uint32_t c;
+    int s;
 
     p = (const uint8_t *)src;
     p_end = p + src_len;
     for (i = 0; p < p_end; i++) {
-        uint32_t c = *p++;
-        if (c >= 0x80) {
+        c = *p;
+        if (c < 0x80) {
+            n = utf8_ascii_run(p, p_end);
+            if (n > 0 && i + n <= dest_len) {
+                for (j = 0; j < n; j++)
+                    dest[i + j] = p[j];
+                p += n;
+                i += n - 1;
+                continue;
+            }
+            p++;
+        } else if (likely((s = utf8_decode_short(p, p_end)) >= 0)) {
+            c = s;
+            p += c < 0x800 ? 2 : 3;
+        } else {
             /* parse utf-8 sequence */
-            c = utf8_decode_len(p - 1, p_end - (p - 1), &p);
+            c = utf8_decode_len(p, p_end - p, &p);
             /* encoding errors are converted as 0xFFFD and use a single byte */
             if (c > 0xFFFF) {
                 if (i < dest_len)

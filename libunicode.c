@@ -862,6 +862,8 @@ static int unicode_decomp_char(uint32_t *res, uint32_t c, bool is_compat1)
     uint32_t v, type, is_compat, code, len;
     int idx_min, idx_max, idx;
 
+    if (c < 0xA0)
+        return 0;
     idx_min = 0;
     idx_max = countof(unicode_decomp_table1) - 1;
     while (idx_min <= idx_max) {
@@ -892,6 +894,8 @@ static int unicode_compose_pair(uint32_t c0, uint32_t c1)
     int idx_min, idx_max, idx, d;
     uint32_t pair[2];
 
+    if (c1 < 0x300)
+        return 0; /* it goes with nothing */
     idx_min = 0;
     idx_max = countof(unicode_comp_table) - 1;
     while (idx_min <= idx_max) {
@@ -928,6 +932,8 @@ static int unicode_get_cc(uint32_t c)
     int pos;
     const uint8_t *p;
 
+    if (c < 0x300)
+        return 0;
     pos = get_index_pos(&code, c,
                         unicode_cc_index, sizeof(unicode_cc_index) / 3);
     if (pos < 0)
@@ -973,23 +979,66 @@ static int unicode_get_cc(uint32_t c)
     }
 }
 
-static void sort_cc(int *buf, int len)
+/* What was looked up last in a text, which has few different characters. */
+typedef struct {
+    uint32_t cc_of[64]; /* the character + 1 */
+    uint8_t cc[64];
+    uint32_t decomp_of[64]; /* the same */
+    uint8_t decomp_len[64];
+    uint32_t decomp[64][2];
+} NormalizeCache;
+
+static int cached_get_cc(NormalizeCache *nc, uint32_t c)
+{
+    int i = c & 63;
+
+    if (c < 0x300)
+        return 0;
+    if (nc->cc_of[i] != c + 1) {
+        nc->cc[i] = unicode_get_cc(c);
+        nc->cc_of[i] = c + 1;
+    }
+    return nc->cc[i];
+}
+
+static int cached_decomp_char(NormalizeCache *nc, uint32_t *res, uint32_t c,
+                              bool is_compat)
+{
+    int l, i = c & 63;
+
+    if (c < 0xA0)
+        return 0;
+    if (nc->decomp_of[i] == c + 1) {
+        memcpy(res, nc->decomp[i], sizeof(nc->decomp[i]));
+        return nc->decomp_len[i];
+    }
+    l = unicode_decomp_char(res, c, is_compat);
+    if (l <= 2) {
+        nc->decomp_of[i] = c + 1;
+        nc->decomp_len[i] = l;
+        if (l > 0)
+            memcpy(nc->decomp[i], res, l * sizeof(res[0]));
+    }
+    return l;
+}
+
+static void sort_cc(NormalizeCache *nc, int *buf, int len)
 {
     int i, j, k, cc, cc1, start, ch1;
 
     for(i = 0; i < len; i++) {
-        cc = unicode_get_cc(buf[i]);
+        cc = cached_get_cc(nc, buf[i]);
         if (cc != 0) {
             start = i;
             j = i + 1;
             while (j < len) {
                 ch1 = buf[j];
-                cc1 = unicode_get_cc(ch1);
+                cc1 = cached_get_cc(nc, ch1);
                 if (cc1 == 0)
                     break;
                 k = j - 1;
                 while (k >= start) {
-                    if (unicode_get_cc(buf[k]) <= cc1)
+                    if (cached_get_cc(nc, buf[k]) <= cc1)
                         break;
                     buf[k + 1] = buf[k];
                     k--;
@@ -1002,7 +1051,7 @@ static void sort_cc(int *buf, int len)
     }
 }
 
-static void to_nfd_rec(DynBuf *dbuf,
+static void to_nfd_rec(NormalizeCache *nc, DynBuf *dbuf,
                        const int *src, int src_len, int is_compat)
 {
     uint32_t c, v;
@@ -1011,6 +1060,14 @@ static void to_nfd_rec(DynBuf *dbuf,
 
     for(i = 0; i < src_len; i++) {
         c = src[i];
+        if (c < 0xA0) {
+            /* a run of what stays as it is */
+            for(l = i + 1; l < src_len && src[l] < 0xA0; l++)
+                continue;
+            dbuf_put(dbuf, (const uint8_t *)&src[i], (l - i) * sizeof(src[0]));
+            i = l - 1;
+            continue;
+        }
         if (c >= 0xac00 && c < 0xd7a4) {
             /* Hangul decomposition */
             c -= 0xac00;
@@ -1020,9 +1077,9 @@ static void to_nfd_rec(DynBuf *dbuf,
             if (v != 0)
                 dbuf_put_u32(dbuf, 0x11a7 + v);
         } else {
-            l = unicode_decomp_char(res, c, is_compat);
+            l = cached_decomp_char(nc, res, c, is_compat);
             if (l) {
-                to_nfd_rec(dbuf, (int *)res, l, is_compat);
+                to_nfd_rec(nc, dbuf, (int *)res, l, is_compat);
             } else {
                 dbuf_put_u32(dbuf, c);
             }
@@ -1053,6 +1110,7 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
     int *buf, buf_len, i, p, starter_pos, cc, last_cc, out_len;
     bool is_compat;
     DynBuf dbuf_s, *dbuf = &dbuf_s;
+    NormalizeCache nc_s, *nc = &nc_s;
     
     if (src_len == 0) {
         *pdst = NULL;
@@ -1060,9 +1118,11 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
     }
 
     is_compat = n_type >> 1;
+    memset(nc->cc_of, 0, sizeof(nc->cc_of));
+    memset(nc->decomp_of, 0, sizeof(nc->decomp_of));
 
     dbuf_init2(dbuf, opaque, realloc_func);
-    if (dbuf_claim(dbuf, sizeof(int) * src_len))
+    if (dbuf_claim(dbuf, sizeof(int) * (size_t)src_len))
         goto fail;
 
     /* common case: latin1 is unaffected by NFC */
@@ -1078,7 +1138,7 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
     not_latin1: ;
     }
 
-    to_nfd_rec(dbuf, (const int *)src, src_len, is_compat);
+    to_nfd_rec(nc, dbuf, (const int *)src, src_len, is_compat);
     if (dbuf_error(dbuf)) {
     fail:
         *pdst = NULL;
@@ -1087,7 +1147,7 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
     buf = (int *)dbuf->buf;
     buf_len = dbuf->size / sizeof(int);
 
-    sort_cc(buf, buf_len);
+    sort_cc(nc, buf, buf_len);
 
     if (buf_len <= 1 || (n_type & 1) != 0) {
         /* NFD / NFKD */
@@ -1100,10 +1160,10 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
     while (i < buf_len) {
         /* find the starter character and test if it is blocked from
            the character at 'i' */
-        last_cc = unicode_get_cc(buf[i]);
+        last_cc = cached_get_cc(nc, buf[i]);
         starter_pos = out_len - 1;
         while (starter_pos >= 0) {
-            cc = unicode_get_cc(buf[starter_pos]);
+            cc = cached_get_cc(nc, buf[starter_pos]);
             if (cc == 0)
                 break;
             if (cc >= last_cc)

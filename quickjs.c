@@ -5248,6 +5248,7 @@ static JSValue string_buffer_end(StringBuffer *s)
 }
 
 /* create a string from a UTF-8 buffer */
+
 JSValue JS_NewStringLen(JSContext *ctx, const char *buf, size_t buf_len)
 {
     JSString *str;
@@ -5286,6 +5287,41 @@ JSValue JS_NewStringLen(JSContext *ctx, const char *buf, size_t buf_len)
             return JS_EXCEPTION;
         utf8_decode_buf16(str16(str), len, buf, buf_len);
         break;
+    }
+    return JS_MKPTR(JS_TAG_STRING, str);
+}
+
+JSValue JS_NewStringUtf8(JSContext *ctx, const char *buf, size_t buf_len)
+{
+    const uint8_t *p = (const uint8_t *)buf, *p_end = p + buf_len;
+    size_t i, end, len;
+    uint8_t n_more, n_four, is_wide = 0;
+    JSString *str;
+
+    /* what is not checked again is worth it for longer ones */
+    if (buf_len < 64 || is_ascii_bytes(p, buf_len))
+        return JS_NewStringLen(ctx, buf, buf_len);
+    len = buf_len;
+    for(i = 0; i < buf_len;) {
+        end = min_size_t(buf_len, i + 128);
+        n_more = n_four = 0;
+        for(; i < end; i++) {
+            n_more += (p[i] & 0xC0) == 0x80;
+            n_four += p[i] >= 0xF0; /* two units */
+            is_wide |= p[i] >= 0xC4; /* past U+00FF */
+        }
+        len = len - n_more + n_four;
+    }
+    if (unlikely(len > JS_STRING_LEN_MAX))
+        return JS_ThrowRangeError(ctx, "invalid string length");
+    str = js_alloc_string(ctx, len, is_wide);
+    if (unlikely(!str))
+        return JS_EXCEPTION;
+    if (is_wide) {
+        utf8_decode_valid16(str16(str), p, p_end);
+    } else {
+        utf8_decode_buf8(str8(str), len + 1, buf, buf_len);
+        str8(str)[len] = '\0';
     }
     return JS_MKPTR(JS_TAG_STRING, str);
 }
@@ -5401,43 +5437,165 @@ bool JS_GetStringChars(JSValueConst val, JSStringChars *out)
     return true;
 }
 
-const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1,
-                             bool cesu8)
+/* How long UTF-16 is as UTF-8. Half a character is three bytes, and so are both
+   halves of one if 'has_pairs' is false. */
+static size_t js_utf8_len16(const uint16_t *s, size_t len, bool has_pairs)
+{
+    size_t i, end, n = len;
+    uint16_t more, halves = 0;
+
+    /* counted in blocks, for which the small counter has room: that is done for
+       many at once */
+    for(i = 0; i < len;) {
+        end = min_size_t(len, i + 16384);
+        more = 0;
+        for(; i < end; i++) {
+            more += (s[i] >= 0x80) + (s[i] >= 0x800);
+            halves |= (s[i] & 0xF800) == 0xD800;
+        }
+        n += more;
+    }
+    if (halves && has_pairs) {
+        for(i = 0; i + 1 < len; i++) {
+            if (is_hi_surrogate(s[i]) && is_lo_surrogate(s[i + 1])) {
+                n -= 2;
+                i++;
+            }
+        }
+    }
+    return n;
+}
+
+static size_t js_utf8_len8(const uint8_t *s, size_t len)
+{
+    size_t i, end, n = len;
+    uint8_t more;
+
+    for(i = 0; i < len;) {
+        end = min_size_t(len, i + 128);
+        more = 0;
+        for(; i < end; i++)
+            more += s[i] >> 7;
+        n += more;
+    }
+    return n;
+}
+
+enum {
+    JS_UTF8_HALVES, /* half a character is written as if it were one */
+    JS_UTF8_CESU, /* as are both halves of one */
+    JS_UTF8_WELL_FORMED, /* U+FFFD is written for a half */
+};
+
+static void js_utf8_encode16(uint8_t *q, const uint16_t *s, size_t len,
+                             int form)
+{
+    size_t i = 0;
+    uint64_t v;
+    uint32_t c;
+
+    while (i < len) {
+        if (i + 4 <= len) {
+            memcpy(&v, s + i, 8);
+            if (!(v & UINT64_C(0xFF80FF80FF80FF80))) {
+                q[0] = s[i];
+                q[1] = s[i + 1];
+                q[2] = s[i + 2];
+                q[3] = s[i + 3];
+                q += 4;
+                i += 4;
+                continue;
+            }
+        }
+        c = s[i++];
+        if (c < 0x80) {
+            *q++ = c;
+        } else if (c < 0x800) {
+            *q++ = (c >> 6) | 0xC0;
+            *q++ = (c & 0x3F) | 0x80;
+        } else {
+            if (is_surrogate(c) && form != JS_UTF8_CESU) {
+                if (is_hi_surrogate(c) && i < len && is_lo_surrogate(s[i]))
+                    c = from_surrogate(c, s[i++]);
+                else if (form == JS_UTF8_WELL_FORMED)
+                    c = 0xFFFD; /* as long as the half would be */
+            }
+            q += utf8_encode(q, c);
+        }
+    }
+}
+
+int64_t JS_GetUtf8Length(JSContext *ctx, JSValueConst val1)
+{
+    JSString *p;
+    JSValue val;
+    int64_t len;
+
+    val = js_force_tostring(ctx, val1);
+    if (JS_IsException(val))
+        return -1;
+    p = JS_VALUE_GET_STRING(val);
+    len = p->is_wide_char ? js_utf8_len16(str16(p), p->len, true) :
+        js_utf8_len8(str8(p), p->len);
+    JS_FreeValue(ctx, val);
+    return len;
+}
+
+uint8_t *JS_NewStringRoom(JSContext *ctx, size_t len, JSValue *pval)
+{
+    JSString *p;
+
+    if (len > JS_STRING_LEN_MAX) {
+        *pval = JS_ThrowRangeError(ctx, "invalid string length");
+        return NULL;
+    }
+    p = js_alloc_string(ctx, len, 0);
+    if (!p) {
+        *pval = JS_EXCEPTION;
+        return NULL;
+    }
+    str8(p)[len] = '\0';
+    *pval = JS_MKPTR(JS_TAG_STRING, p);
+    return str8(p);
+}
+
+static const char *js_to_cstring(JSContext *ctx, size_t *plen,
+                                 JSValueConst val1, int form)
 {
     JSValue val;
     JSString *str, *str_new;
-    int pos, len, c, c1;
+    size_t pos, len, size;
     uint8_t *q;
+    int c;
 
     val = js_force_tostring(ctx, val1);
     if (JS_IsException(val))
         goto fail;
     str = JS_VALUE_GET_STRING(val);
     len = str->len;
-    if (!str->is_wide_char) {
+    /* ASCII strings are the most common case */
+    if (!str->is_wide_char && str->kind == JS_STRING_KIND_NORMAL &&
+        is_ascii_bytes(str8(str), len)) {
+        if (plen)
+            *plen = len;
+        return (const char *)str8(str);
+    }
+    size = str->is_wide_char ? js_utf8_len16(str16(str), len, form != JS_UTF8_CESU) :
+        js_utf8_len8(str8(str), len);
+    if (size > JS_STRING_LEN_MAX) {
+        JS_ThrowRangeError(ctx, "invalid string length");
+        goto fail;
+    }
+    str_new = js_alloc_string(ctx, size, 0);
+    if (!str_new)
+        goto fail;
+    q = str8(str_new);
+    if (str->is_wide_char) {
+        js_utf8_encode16(q, str16(str), len, form);
+    } else {
         const uint8_t *src = str8(str);
-        int count;
 
-        /* count the number of non-ASCII characters */
-        /* Scanning the whole string is required for ASCII strings,
-           and computing the number of non-ASCII bytes is less expensive
-           than testing each byte, hence this method is faster for ASCII
-           strings, which is the most common case.
-         */
-        count = 0;
-        for (pos = 0; pos < len; pos++) {
-            count += src[pos] >> 7;
-        }
-        if (count == 0 && str->kind == JS_STRING_KIND_NORMAL) {
-            if (plen)
-                *plen = len;
-            return (const char *)src;
-        }
-        str_new = js_alloc_string(ctx, len + count, 0);
-        if (!str_new)
-            goto fail;
-        q = str8(str_new);
-        for (pos = 0; pos < len; pos++) {
+        for(pos = 0; pos < len; pos++) {
             c = src[pos];
             if (c < 0x80) {
                 *q++ = c;
@@ -5446,40 +5604,8 @@ const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1,
                 *q++ = (c & 0x3f) | 0x80;
             }
         }
-    } else {
-        const uint16_t *src = str16(str);
-        /* Allocate 3 bytes per 16 bit code point. Surrogate pairs may
-           produce 4 bytes but use 2 code points.
-         */
-        str_new = js_alloc_string(ctx, len * 3, 0);
-        if (!str_new)
-            goto fail;
-        q = str8(str_new);
-        pos = 0;
-        while (pos < len) {
-            c = src[pos++];
-            if (c < 0x80) {
-                *q++ = c;
-            } else {
-                if (is_hi_surrogate(c)) {
-                    if (pos < len && !cesu8) {
-                        c1 = src[pos];
-                        if (is_lo_surrogate(c1)) {
-                            pos++;
-                            c = from_surrogate(c, c1);
-                        } else {
-                            /* Keep unmatched surrogate code points */
-                            /* c = 0xfffd; */ /* error */
-                        }
-                    } else {
-                        /* Keep unmatched surrogate code points */
-                        /* c = 0xfffd; */ /* error */
-                    }
-                }
-                q += utf8_encode(q, c);
-            }
-        }
     }
+    q = str8(str_new) + size;
 
     *q = '\0';
     str_new->len = q - str8(str_new);
@@ -5492,6 +5618,28 @@ fail:
     if (plen)
         *plen = 0;
     return NULL;
+}
+
+const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1,
+                             bool cesu8)
+{
+    return js_to_cstring(ctx, plen, val1, cesu8 ? JS_UTF8_CESU : JS_UTF8_HALVES);
+}
+
+const char *JS_ToUtf8Len(JSContext *ctx, size_t *plen, JSValueConst val1)
+{
+    return js_to_cstring(ctx, plen, val1, JS_UTF8_WELL_FORMED);
+}
+
+const char *JS_AtomToUtf8Len(JSContext *ctx, size_t *plen, JSAtom atom)
+{
+    JSValue str;
+    const char *cstr;
+
+    str = JS_AtomToString(ctx, atom);
+    cstr = JS_ToUtf8Len(ctx, plen, str);
+    JS_FreeValue(ctx, str);
+    return cstr;
 }
 
 static void copy_str16(uint16_t *dst, JSString *p, int offset, int len)
@@ -50602,9 +50750,19 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
     j = -1;
     n = p->len;
     b = js_malloc(ctx, max_int(1, n) * sizeof(*b));
-    if (b)
-        for (i = j = 0; i < n;)
-            b[j++] = string_getc(p, &i);
+    if (b && !p->is_wide_char) {
+        for (j = 0; j < n; j++)
+            b[j] = str8(p)[j];
+    } else if (b) {
+        const uint16_t *src = str16(p);
+
+        for (i = j = 0; i < n;) {
+            if (is_surrogate(src[i]))
+                b[j++] = string_getc(p, &i);
+            else
+                b[j++] = src[i++];
+        }
+    }
     *pbuf = b;
     return j;
 }
@@ -50747,18 +50905,58 @@ static int JS_ToUTF32String(JSContext *ctx, uint32_t **pbuf, JSValue val1)
 
 static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
 {
+    uint32_t c, any = 0;
+    size_t size = len;
+    uint16_t *d;
+    JSString *p;
     int i;
-    StringBuffer b_s, *b = &b_s;
-    if (string_buffer_init(ctx, b, len))
-        return JS_EXCEPTION;
+
     for(i = 0; i < len; i++) {
-        if (string_buffer_putc(b, buf[i]))
-            goto fail;
+        any |= buf[i];
+        size += buf[i] > 0xFFFF;
     }
-    return string_buffer_end(b);
- fail:
-    string_buffer_free(b);
-    return JS_EXCEPTION;
+    if (size > JS_STRING_LEN_MAX)
+        return JS_ThrowRangeError(ctx, "invalid string length");
+    if (size == 0)
+        return js_empty_string(ctx->rt);
+    p = js_alloc_string(ctx, size, any > 0xFF);
+    if (!p)
+        return JS_EXCEPTION;
+    if (any <= 0xFF) {
+        for(i = 0; i < len; i++)
+            str8(p)[i] = buf[i];
+        str8(p)[len] = '\0';
+    } else if (size == len) {
+        for(i = 0; i < len; i++)
+            str16(p)[i] = buf[i];
+    } else {
+        d = str16(p);
+        for(i = 0; i < len; i++) {
+            c = buf[i];
+            if (c > 0xFFFF) {
+                *d++ = get_hi_surrogate(c);
+                c = get_lo_surrogate(c);
+            }
+            *d++ = c;
+        }
+    }
+    return JS_MKPTR(JS_TAG_STRING, p);
+}
+
+/* below U+0300 nothing composes with what is before it */
+static bool js_is_nfc_plain(JSValueConst val)
+{
+    JSString *p;
+    uint32_t i, any = 0;
+
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING)
+        return false;
+    p = JS_VALUE_GET_STRING(val);
+    if (p->is_wide_char) {
+        for(i = 0; i < p->len; i++)
+            any |= str16(p)[i] >= 0x300;
+    }
+    return !any;
 }
 
 static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
@@ -50774,12 +50972,6 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
     val = JS_ToStringCheckObject(ctx, this_val);
     if (JS_IsException(val))
         return val;
-    buf = NULL; // appease bogus -Wmaybe-uninitialized warning
-    buf_len = JS_ToUTF32String(ctx, &buf, val);
-    JS_FreeValue(ctx, val);
-    if (buf_len < 0)
-        return JS_EXCEPTION;
-
     if (argc == 0 || JS_IsUndefined(argv[0])) {
         n_type = UNICODE_NFC;
     } else {
@@ -50804,11 +50996,19 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
             JS_FreeCString(ctx, form);
             JS_ThrowRangeError(ctx, "bad normalization form");
         fail1:
-            js_free(ctx, buf);
+            JS_FreeValue(ctx, val);
             return JS_EXCEPTION;
         }
         JS_FreeCString(ctx, form);
     }
+
+    if (n_type == UNICODE_NFC && js_is_nfc_plain(val))
+        return val;
+    buf = NULL; // appease bogus -Wmaybe-uninitialized warning
+    buf_len = JS_ToUTF32String(ctx, &buf, val);
+    JS_FreeValue(ctx, val);
+    if (buf_len < 0)
+        return JS_EXCEPTION;
 
     out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
                                 ctx, js_dbuf_realloc);
@@ -61764,6 +61964,11 @@ static JSValue js_Date_parse(JSContext *ctx, JSValueConst this_val,
     }
     JS_FreeValue(ctx, s);
     return rv;
+}
+
+double JS_GetDateNow(JSContext *ctx)
+{
+    return date_now(ctx);
 }
 
 static JSValue js_Date_now(JSContext *ctx, JSValueConst this_val,
