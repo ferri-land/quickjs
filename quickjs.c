@@ -628,6 +628,7 @@ typedef struct JSMapState {
     struct list_head records; /* list of JSMapRecord.link */
     uint32_t record_count;
     JSMapRecord **hash_table;
+    JSMapRecord *few_buckets[4]; /* the table until it grows */
     uint32_t hash_size; /* must be a power of two */
     uint32_t record_count_threshold; /* count at which a hash table
                                         resize is needed */
@@ -56317,6 +56318,8 @@ static JSMapRecord *map_find_record_hash(JSContext *ctx, JSMapState *s,
 static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
                                    JSValueConst key, uint32_t h);
 static uint32_t map_hash_key(JSContext *ctx, JSValueConst key);
+static void map_hash_resize(JSContext *ctx, JSMapState *s,
+                            uint32_t new_hash_size);
 static JSValueConst map_normalize_key_const(JSContext *ctx, JSValueConst key);
 
 /* Adds what an array has where nothing of a script's runs for that. False, with
@@ -56339,6 +56342,8 @@ static bool js_map_add_plain(JSContext *ctx, JSMapState *s, JSValueConst arr,
                 return false;
         }
     }
+    if (count >= s->record_count_threshold && count < (1u << 30))
+        map_hash_resize(ctx, s, 2u << (31 - clz32(count)));
     for (i = 0; i < count; i++) {
         pair = NULL;
         key = arrp[i];
@@ -56384,12 +56389,9 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
     init_list_head(&s->records);
     s->is_weak = is_weak;
     JS_SetOpaqueInternal(obj, s);
-    s->hash_size = 1;
-    s->hash_table = js_malloc(ctx, sizeof(s->hash_table[0]) * s->hash_size);
-    if (!s->hash_table)
-        goto fail;
-    s->hash_table[0] = NULL;
-    s->record_count_threshold = 2;
+    s->hash_size = countof(s->few_buckets);
+    s->hash_table = s->few_buckets;
+    s->record_count_threshold = s->hash_size;
 
     arr = JS_UNDEFINED;
     if (argc > 0)
@@ -56583,23 +56585,20 @@ static JSMapRecord *map_find_record(JSContext *ctx, JSMapState *s,
 
 // The table has at least as many buckets as there are records, so that a
 // bucket holds one record on average and often none.
-static void map_hash_resize(JSContext *ctx, JSMapState *s)
+static void map_hash_resize(JSContext *ctx, JSMapState *s,
+                            uint32_t new_hash_size)
 {
-    uint32_t new_hash_size, h;
+    uint32_t h;
     JSMapRecord **new_hash_table, *mr;
     struct list_head *el;
 
-    /* XXX: no reporting of memory allocation failure */
-    if (s->hash_size == 1)
-        new_hash_size = 4;
-    else
-        new_hash_size = s->hash_size * 2;
-    new_hash_table = js_realloc(ctx, s->hash_table,
-                                sizeof(new_hash_table[0]) * new_hash_size);
+    /* without memory for it the buckets get longer, and nothing is thrown */
+    new_hash_table = js_mallocz_rt(ctx->rt, sizeof(new_hash_table[0]) *
+                                   (size_t)new_hash_size);
     if (!new_hash_table)
         return;
-
-    memset(new_hash_table, 0, sizeof(new_hash_table[0]) * new_hash_size);
+    if (s->hash_table != s->few_buckets)
+        js_free(ctx, s->hash_table);
 
     list_for_each(el, &s->records) {
         mr = list_entry(el, JSMapRecord, link);
@@ -56678,7 +56677,7 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
     list_add_tail(&mr->link, &s->records);
     s->record_count++;
     if (s->record_count >= s->record_count_threshold) {
-        map_hash_resize(ctx, s);
+        map_hash_resize(ctx, s, s->hash_size * 2);
     }
     return mr;
 }
@@ -57052,7 +57051,8 @@ static void js_map_finalizer(JSRuntime *rt, JSValueConst val)
             }
             js_free_rt(rt, mr);
         }
-        js_free_rt(rt, s->hash_table);
+        if (s->hash_table != s->few_buckets)
+            js_free_rt(rt, s->hash_table);
         js_free_rt(rt, s);
     }
 }
