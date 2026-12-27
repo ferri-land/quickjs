@@ -45057,7 +45057,7 @@ static JSValue js_typed_array___speciesCreate(JSContext *ctx,
 static JSValue js_array_every(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv, int special)
 {
-    JSValue obj, val, index_val, res, ret;
+    JSValue obj, val, res, ret, call_args[3];
     JSValueConst args[3];
     JSValueConst func, this_arg;
     int64_t len, k, n;
@@ -45142,12 +45142,15 @@ static JSValue js_array_every(JSContext *ctx, JSValueConst this_val,
                 goto exception;
         }
         if (present) {
-            index_val = js_int64(k);
-            args[0] = val;
-            args[1] = index_val;
-            args[2] = obj;
-            res = JS_Call(ctx, func, this_arg, 3, args);
-            JS_FreeValue(ctx, index_val);
+            /* the callback has these for itself, so they are not copied */
+            call_args[0] = js_dup(val);
+            call_args[1] = js_int64(k);
+            call_args[2] = js_dup(obj);
+            res = JS_CallInternal(ctx, func, this_arg, JS_UNDEFINED, 3,
+                                  vc(call_args), 0);
+            JS_FreeValue(ctx, call_args[0]);
+            JS_FreeValue(ctx, call_args[1]);
+            JS_FreeValue(ctx, call_args[2]);
             if (JS_IsException(res))
                 goto exception;
             switch (special) {
