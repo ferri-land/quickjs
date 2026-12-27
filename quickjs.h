@@ -1535,6 +1535,20 @@ JS_EXTERN JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj);
    returns a module. */
 JS_EXTERN int JS_ResolveModule(JSContext *ctx, JSValueConst obj);
 
+typedef struct JSStackFrameInfo {
+    JSAtom filename;  // this and the next belong to the function that runs
+    JSAtom func_name; // JS_ATOM_NULL if it has none
+    int line;
+    int column;
+    bool is_async; // awaits the one before it, and isn't on the stack itself
+} JSStackFrameInfo;
+
+// Where script is being run, innermost first: up to 'max' frames, native ones
+// left out. Returns how many. Unlike the stack of an Error it costs no more
+// than looking, and nothing that a script does to Error changes it.
+JS_EXTERN int JS_GetStackFrames(JSContext *ctx, JSStackFrameInfo *frames,
+                                int max);
+
 /* only exported for os.Worker() */
 JS_EXTERN JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels);
 /* don't call this recursively */

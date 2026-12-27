@@ -8890,6 +8890,47 @@ static JSStackFrame *js_async_caller_frame(JSStackFrame *sf)
     return &s->func_state.frame;
 }
 
+int JS_GetStackFrames(JSContext *ctx, JSStackFrameInfo *frames, int max)
+{
+    JSStackFrame *sf, *sf_next, *sf_async = NULL;
+    JSFunctionBytecode *b;
+    JSStackFrameInfo *info;
+    JSObject *p;
+    bool in_async = false, is_async;
+    int n = 0;
+
+    // the same way through the frames as in build_backtrace()
+    for (sf = ctx->rt->current_stack_frame; sf != NULL && n < max; sf = sf_next) {
+        is_async = in_async;
+        if (in_async) {
+            sf_next = js_async_caller_frame(sf);
+        } else {
+            if (js_is_async_function_frame(sf))
+                sf_async = sf;
+            sf_next = sf->prev_frame;
+            if (!sf_next && sf_async) {
+                sf_next = js_async_caller_frame(sf_async);
+                in_async = true;
+            }
+        }
+        p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (!js_class_has_bytecode(p->class_id))
+            continue;
+        b = p->u.func.function_bytecode;
+        if (sf->cur_pc && b->filename != JS_ATOM_NULL) {
+            info = &frames[n++];
+            info->filename = b->filename;
+            info->func_name = b->func_name;
+            info->line = find_line_num(ctx, b, sf->cur_pc - b->byte_code_buf - 1,
+                                       &info->column);
+            info->is_async = is_async;
+        }
+        if (b->backtrace_barrier)
+            break;
+    }
+    return n;
+}
+
 /* if filename != NULL, an additional level is added with the filename
    and line number information (used for parse error). */
 static void build_backtrace(JSContext *ctx, JSValueConst error_val,
