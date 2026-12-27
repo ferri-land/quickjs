@@ -3317,6 +3317,49 @@ static void collections(void)
     JS_FreeRuntime(rt);
 }
 
+static JSValue halt_from_script(JSContext *ctx, JSValueConst this_val,
+                                int argc, JSValueConst *argv)
+{
+    JS_RequestHalt(JS_GetRuntime(ctx));
+    return JS_UNDEFINED;
+}
+
+static void request_halt(void)
+{
+    static const char *const scripts[] = {
+        "halt(); try { Math.abs(1) } catch {} ran = true",
+        "halt(); for (;;) {}",
+        "halt(); try { /(a+)+$/.test('a'.repeat(30) + 'b') } catch {} ran = true",
+    };
+    size_t i;
+
+    for (i = 0; i < countof(scripts); i++) {
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue global = JS_GetGlobalObject(ctx), ret, error;
+
+        JS_SetPropertyStr(ctx, global, "ran", JS_FALSE);
+        JS_SetPropertyStr(ctx, global, "halt",
+                          JS_NewCFunction(ctx, halt_from_script, "halt", 0));
+        ret = eval(ctx, scripts[i]);
+        assert(JS_IsException(ret));
+        error = JS_GetException(ctx);
+        assert(JS_IsUncatchableError(error));
+        JS_FreeValue(ctx, error);
+        /* neither of these gives the stack back */
+        JS_UpdateStackTop(rt);
+        JS_SetMaxStackSize(rt, 0);
+        ret = eval(ctx, "Math.abs(1)");
+        assert(JS_IsException(ret));
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        ret = JS_GetPropertyStr(ctx, global, "ran");
+        assert(!JS_VALUE_GET_BOOL(ret));
+        JS_FreeValue(ctx, global);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 int main(void)
 {
     cfunctions();
@@ -3377,5 +3420,6 @@ int main(void)
     read_obj_rom_data();
     embedder_clocks();
     collections();
+    request_halt();
     return 0;
 }

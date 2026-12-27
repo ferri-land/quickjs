@@ -636,6 +636,10 @@ JS_EXTERN void JS_SetMaxStackSize(JSRuntime *rt, size_t stack_size);
 // for native code that recurses: whether there are |size| more bytes of stack,
 // with an exception pending if not
 JS_EXTERN bool JS_CheckStack(JSContext *ctx, size_t size);
+// Stops the runtime for good: the next call of any function and the next look
+// at the interrupt handler throw an error that no script catches. The only
+// function that another thread may call, for as long as the runtime is alive.
+JS_EXTERN void JS_RequestHalt(JSRuntime *rt);
 /* should be called when changing thread to update the stack top value
    used to check stack overflow. */
 JS_EXTERN void JS_UpdateStackTop(JSRuntime *rt);

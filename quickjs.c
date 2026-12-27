@@ -312,7 +312,8 @@ struct JSRuntime {
     /* stack limitation */
     uintptr_t stack_size; /* in bytes, 0 if no limit */
     uintptr_t stack_top;
-    uintptr_t stack_limit; /* lower stack limit */
+    uintptr_t stack_limit; /* lower stack limit, see JS_RequestHalt() */
+    uintptr_t is_halted; /* written by any thread */
 
     JSValue current_exception;
     /* true if inside an out of memory error, to avoid recursing */
@@ -1428,6 +1429,7 @@ static JSProperty *add_property(JSContext *ctx,
 static void free_property(JSRuntime *rt, JSProperty *pr, int prop_flags);
 static int JS_ToBigInt64Free(JSContext *ctx, int64_t *pres, JSValue val);
 static JSValue JS_ThrowStackOverflow(JSContext *ctx);
+static void JS_ThrowInterrupted(JSContext *ctx);
 static int JS_DefineAutoInitProperty(JSContext *ctx, JSValueConst this_obj,
                                      JSAtom prop, JSAutoInitIDEnum id,
                                      void *opaque, int flags);
@@ -2393,11 +2395,25 @@ static inline uintptr_t js_get_stack_pointer(void)
 #endif
 }
 
+/* The two fields that JS_RequestHalt() writes while the runtime's own thread
+   is at work. Reading the limit has to stay a plain load: every call does. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define js_shared_load_relaxed(p) (*(volatile uintptr_t *)(p))
+#define js_shared_load(p) \
+    ((uintptr_t)_InterlockedCompareExchangePointer((void *volatile *)(p), NULL, NULL))
+#define js_shared_store(p, v) \
+    ((void)_InterlockedExchangePointer((void *volatile *)(p), (void *)(v)))
+#else
+#define js_shared_load_relaxed(p) __atomic_load_n(p, __ATOMIC_RELAXED)
+#define js_shared_load(p) __atomic_load_n(p, __ATOMIC_SEQ_CST)
+#define js_shared_store(p, v) __atomic_store_n(p, v, __ATOMIC_SEQ_CST)
+#endif
+
 static inline bool js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
 {
     uintptr_t sp;
     sp = js_get_stack_pointer() - alloca_size;
-    return unlikely(sp < rt->stack_limit);
+    return unlikely(sp < js_shared_load_relaxed(&rt->stack_limit));
 }
 
 bool JS_CheckStack(JSContext *ctx, size_t size)
@@ -3421,11 +3437,20 @@ JSRuntime *JS_GetRuntime(JSContext *ctx)
 
 static void update_stack_limit(JSRuntime *rt)
 {
-    if (rt->stack_size == 0 || rt->stack_top < rt->stack_size) {
-        rt->stack_limit = 0; /* no limit */
-    } else {
-        rt->stack_limit = rt->stack_top - rt->stack_size;
-    }
+    uintptr_t limit = 0; /* no limit */
+
+    if (rt->stack_size != 0 && rt->stack_top >= rt->stack_size)
+        limit = rt->stack_top - rt->stack_size;
+    js_shared_store(&rt->stack_limit, limit);
+    /* in this order, or a request made meanwhile would be written over */
+    if (js_shared_load(&rt->is_halted))
+        js_shared_store(&rt->stack_limit, UINTPTR_MAX);
+}
+
+void JS_RequestHalt(JSRuntime *rt)
+{
+    js_shared_store(&rt->is_halted, 1);
+    js_shared_store(&rt->stack_limit, UINTPTR_MAX);
 }
 
 void JS_SetMaxStackSize(JSRuntime *rt, size_t stack_size)
@@ -9438,6 +9463,10 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
 
 static JSValue JS_ThrowStackOverflow(JSContext *ctx)
 {
+    if (js_shared_load(&ctx->rt->is_halted)) {
+        JS_ThrowInterrupted(ctx);
+        return JS_EXCEPTION;
+    }
     return JS_ThrowRangeError(ctx, "Maximum call stack size exceeded");
 }
 
@@ -9523,6 +9552,10 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
+    if (js_shared_load(&rt->is_halted)) {
+        JS_ThrowInterrupted(ctx);
+        return -1;
+    }
     if (rt->interrupt_handler) {
         if (rt->interrupt_handler(ctx, rt->interrupt_opaque)) {
             JS_ThrowInterrupted(ctx);
@@ -51207,8 +51240,9 @@ int lre_check_timeout(void *opaque)
 {
     JSContext *ctx = opaque;
     JSRuntime *rt = ctx->rt;
-    return (rt->interrupt_handler &&
-            rt->interrupt_handler(ctx, rt->interrupt_opaque));
+    return js_shared_load(&rt->is_halted) ||
+        (rt->interrupt_handler &&
+         rt->interrupt_handler(ctx, rt->interrupt_opaque));
 }
 
 void *lre_realloc(void *opaque, void *ptr, size_t size)
