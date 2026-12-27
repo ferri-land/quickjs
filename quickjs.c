@@ -2766,7 +2766,7 @@ int JS_EnqueueTick(JSContext *ctx, JSJobFunc *job_func,
 }
 
 /* the list that the next job is taken from, or NULL if there is none */
-static struct list_head *js_next_job_list(JSRuntime *rt)
+static inline struct list_head *js_next_job_list(JSRuntime *rt)
 {
     if (!list_empty(&rt->job_list) &&
         (rt->in_microtasks || list_empty(&rt->tick_list)))
@@ -7269,6 +7269,7 @@ static JSValue js_new_plain_function(JSContext *ctx, JSClassID class_id,
 typedef struct JSCFunctionDataRecord {
     JSCFunctionData *func; /* NULL if native_func is there */
     JSNativeFunction *native_func;
+    JSPromiseReaction *reaction; /* see JS_PromiseReact() */
     void *opaque;
     uint8_t length;
     uint8_t data_len;
@@ -7377,6 +7378,7 @@ static JSValue js_new_function_with_data(JSContext *ctx, const char *name,
     }
     s->func = NULL;
     s->native_func = NULL;
+    s->reaction = NULL;
     s->opaque = NULL;
     s->length = length;
     s->data_len = data_len;
@@ -57482,6 +57484,13 @@ static void promise_reaction_data_free(JSRuntime *rt,
 #define promise_trace(...)
 #endif
 
+static JSCFunctionDataRecord *js_get_reaction(JSValueConst handler)
+{
+    JSCFunctionDataRecord *s = JS_GetOpaque(handler, JS_CLASS_C_FUNCTION_DATA);
+
+    return s && s->reaction ? s : NULL;
+}
+
 static JSValue promise_reaction_job(JSContext *ctx, int argc,
                                     JSValueConst *argv)
 {
@@ -57506,6 +57515,10 @@ static JSValue promise_reaction_job(JSContext *ctx, int argc,
     } else if (JS_GetClassID(handler) == JS_CLASS_ASYNC_FUNCTION_RESOLVE) {
         return js_async_function_go_on(ctx, JS_VALUE_GET_OBJ(handler), arg,
                                        is_reject);
+    } else if (JS_GetClassID(handler) == JS_CLASS_C_FUNCTION_DATA &&
+               js_get_reaction(handler)) {
+        JSCFunctionDataRecord *s = js_get_reaction(handler);
+        return s->reaction(ctx, is_reject, arg, s->opaque, s->data_len, s->data);
     } else {
         res = JS_Call(ctx, handler, JS_UNDEFINED, 1, &arg);
     }
@@ -57551,15 +57564,21 @@ static void js_enqueue_reaction(JSContext *ctx, JSValueConst handler,
                                 JSValueConst value, bool is_reject,
                                 JSValueConst async_context)
 {
-    JSValueConst args[5];
+    JSJobEntry *e;
 
-    args[0] = resolving_funcs[0];
-    args[1] = resolving_funcs[1];
-    args[2] = handler;
-    args[3] = js_bool(is_reject);
-    args[4] = value;
-    js_enqueue_job(ctx, &ctx->rt->job_list, promise_reaction_job, 5, args,
-                   async_context);
+    e = js_malloc(ctx, sizeof(*e) + 5 * sizeof(JSValue));
+    if (unlikely(!e))
+        return;
+    e->ctx = ctx;
+    e->job_func = promise_reaction_job;
+    e->async_context = js_dup(async_context);
+    e->argc = 5;
+    e->argv[0] = js_dup(resolving_funcs[0]);
+    e->argv[1] = js_dup(resolving_funcs[1]);
+    e->argv[2] = js_dup(handler);
+    e->argv[3] = js_bool(is_reject);
+    e->argv[4] = js_dup(value);
+    list_add_tail(&e->link, &ctx->rt->job_list);
 }
 
 static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
@@ -57970,6 +57989,51 @@ static JSValue js_new_hidden_capability(JSContext *ctx,
 JSValue JS_NewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs)
 {
     return js_new_promise_capability(ctx, resolving_funcs, JS_UNDEFINED);
+}
+
+JSValue JS_NewPendingPromise(JSContext *ctx)
+{
+    return js_promise_new_internal(ctx);
+}
+
+void JS_SettlePromise(JSContext *ctx, JSValueConst promise, bool is_reject,
+                      JSValueConst value)
+{
+    if (JS_IsPromise(promise))
+        js_promise_resolve_with(ctx, promise, value, is_reject);
+}
+
+int JS_PromiseReact(JSContext *ctx, JSValueConst promise,
+                    JSPromiseReaction *func, void *opaque,
+                    int data_len, JSValueConst *data)
+{
+    JSValueConst no_funcs[2] = { JS_UNDEFINED, JS_UNDEFINED };
+    JSValueConst handlers[2];
+    JSCFunctionDataRecord *s;
+    JSValue handler;
+    int i, ret;
+
+    if (!JS_GetOpaque2(ctx, promise, JS_CLASS_PROMISE))
+        return -1;
+    /* no script gets to see it, so it has none of a function's properties */
+    handler = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_C_FUNCTION_DATA);
+    if (JS_IsException(handler))
+        return -1;
+    s = js_mallocz(ctx, sizeof(*s) + data_len * sizeof(JSValue));
+    if (!s) {
+        JS_FreeValue(ctx, handler);
+        return -1;
+    }
+    s->reaction = func;
+    s->opaque = opaque;
+    s->data_len = data_len;
+    for(i = 0; i < data_len; i++)
+        s->data[i] = js_dup(data[i]);
+    JS_SetOpaqueInternal(handler, s);
+    handlers[0] = handlers[1] = handler;
+    ret = perform_promise_then(ctx, promise, handlers, no_funcs);
+    JS_FreeValue(ctx, handler);
+    return ret;
 }
 
 JSValue JS_PromiseThen(JSContext *ctx, JSValueConst promise,

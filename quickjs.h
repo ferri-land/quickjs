@@ -1339,6 +1339,21 @@ typedef enum JSPromiseStateEnum {
     JS_PROMISE_REJECTED,
 } JSPromiseStateEnum;
 
+// A promise without resolving functions, for a host that settles it itself.
+JS_EXTERN JSValue JS_NewPendingPromise(JSContext *ctx);
+// What its resolving functions would do. Only for a promise made with
+// JS_NewPendingPromise(), and only once: a thenable settles it later.
+JS_EXTERN void JS_SettlePromise(JSContext *ctx, JSValueConst promise,
+                                bool is_reject, JSValueConst value);
+// Has 'func' called in a job of its own once the promise is settled, without a
+// function for it or another promise. The promise counts as handled. An
+// exception that 'func' returns fails the job.
+typedef JSValue JSPromiseReaction(JSContext *ctx, bool is_reject,
+                                  JSValueConst value, void *opaque,
+                                  int data_len, JSValue *data);
+JS_EXTERN int JS_PromiseReact(JSContext *ctx, JSValueConst promise,
+                              JSPromiseReaction *func, void *opaque,
+                              int data_len, JSValueConst *data);
 JS_EXTERN JSValue JS_NewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs);
 JS_EXTERN JSValue JS_PromiseThen(JSContext *ctx, JSValueConst promise,
                                 JSValueConst on_fulfilled,
