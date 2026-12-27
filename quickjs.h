@@ -547,6 +547,8 @@ JS_EXTERN JSValue JS_NewNativeFunction(JSContext *ctx, JSNativeFunction *func,
                                        const char *name, size_t name_len,
                                        int length,
                                        int data_len, JSValueConst *data);
+// The function that is being called, for one of the kinds above to know itself.
+JS_EXTERN JSValueConst JS_GetCurrentFunction(JSContext *ctx);
 // its values, for writing too, or NULL if it is no such function
 JS_EXTERN JSValue *JS_GetNativeFunctionData(JSValueConst func_obj, int *plen);
 
@@ -661,6 +663,19 @@ JS_EXTERN bool JS_IsLiveObject(JSRuntime *rt, JSValueConst obj);
 
 JS_EXTERN JSContext *JS_NewContext(JSRuntime *rt);
 JS_EXTERN void JS_FreeContext(JSContext *s);
+// How many bytes before what a counted value or a JSContext points to its
+// count is, an int. For a host in another language that takes references often;
+// the last one is given back with JS_FreeValue() or JS_FreeContext().
+#define JS_REF_COUNT_BEFORE 4
+// Where an object has its class and what JS_SetOpaque() put there, for a host
+// that asks for them on each call. Only for what JS_IsObject() is true for.
+#if INTPTR_MAX >= INT64_MAX
+#define JS_OBJECT_CLASS_ID_AT 18
+#define JS_OBJECT_OPAQUE_AT 48
+#else
+#define JS_OBJECT_CLASS_ID_AT 10
+#define JS_OBJECT_OPAQUE_AT 24
+#endif
 JS_EXTERN JSContext *JS_DupContext(JSContext *ctx);
 JS_EXTERN void *JS_GetContextOpaque(JSContext *ctx);
 JS_EXTERN void JS_SetContextOpaque(JSContext *ctx, void *opaque);
@@ -1057,6 +1072,15 @@ static inline const uint16_t *JS_ToCStringUTF16(JSContext *ctx,
 {
     return JS_ToCStringLenUTF16(ctx, NULL, val1);
 }
+// The characters of a string where the engine has them, for as long as the
+// value is alive: Latin-1, or UTF-16 when is_wide. Returns false for what is no
+// string, or one that is not in one piece yet.
+typedef struct JSStringChars {
+    const void *chars;
+    uint32_t len;
+    bool is_wide;
+} JSStringChars;
+JS_EXTERN bool JS_GetStringChars(JSValueConst val, JSStringChars *out);
 JS_EXTERN void JS_FreeCString(JSContext *ctx, const char *ptr);
 JS_EXTERN void JS_FreeCStringRT(JSRuntime *rt, const char *ptr);
 JS_EXTERN void JS_FreeCStringUTF16(JSContext *ctx, const uint16_t *ptr);

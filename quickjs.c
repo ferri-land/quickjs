@@ -458,6 +458,9 @@ typedef struct JSVarRef {
 static inline JSMallocBlockHeader *js_rc(const void *p) {
     return (JSMallocBlockHeader *)((uint8_t *)(uintptr_t)p - offsetof(JSMallocBlockHeader, user_data));
 }
+static_assert(offsetof(JSMallocBlockHeader, user_data) -
+              offsetof(JSMallocBlockHeader, ref_count) == JS_REF_COUNT_BEFORE,
+              "JS_REF_COUNT_BEFORE is where the count is");
 #define JS_REF_COUNT(p) (js_rc(p)->ref_count)
 #define JS_GC_TYPE(p)   (js_rc(p)->gc_obj_type)
 #define JS_GC_MARK(p)   (js_rc(p)->mark)
@@ -1195,6 +1198,9 @@ struct JSObject {
     } u;
     /* byte sizes: 40/48/72 */
 };
+static_assert(offsetof(struct JSObject, class_id) == JS_OBJECT_CLASS_ID_AT &&
+              offsetof(struct JSObject, u.opaque) == JS_OBJECT_OPAQUE_AT,
+              "quickjs.h says where these are");
 
 typedef struct JSCallSiteData {
     JSValue filename;
@@ -5356,6 +5362,19 @@ static JSValue js_force_tostring(JSContext *ctx, JSValueConst val1)
 /* return (NULL, 0) if exception. */
 /* return pointer into a JSString with a live ref_count */
 /* cesu8 determines if non-BMP1 codepoints are encoded as 1 or 2 utf-8 sequences */
+bool JS_GetStringChars(JSValueConst val, JSStringChars *out)
+{
+    JSString *p;
+
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING)
+        return false;
+    p = JS_VALUE_GET_STRING(val);
+    out->len = p->len;
+    out->is_wide = p->is_wide_char;
+    out->chars = p->is_wide_char ? (const void *)str16(p) : (const void *)str8(p);
+    return true;
+}
+
 const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1,
                              bool cesu8)
 {
@@ -58668,6 +58687,13 @@ static JSValue js_new_hidden_capability(JSContext *ctx,
 JSValue JS_NewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs)
 {
     return js_new_promise_capability(ctx, resolving_funcs, JS_UNDEFINED);
+}
+
+JSValueConst JS_GetCurrentFunction(JSContext *ctx)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+
+    return sf ? safe_const(sf->cur_func) : JS_UNDEFINED;
 }
 
 JSValue JS_NewPendingPromise(JSContext *ctx)
