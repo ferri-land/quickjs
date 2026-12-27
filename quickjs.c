@@ -11479,7 +11479,8 @@ static int add_fast_array_element(JSContext *ctx, JSObject *p,
         }
     }
     if (unlikely(new_len > p->u.array.u1.size)) {
-        if (expand_fast_array(ctx, p, new_len)) {
+        /* one that grows by appending seldom stops at the first element */
+        if (expand_fast_array(ctx, p, max_uint32(new_len, 4))) {
             JS_FreeValue(ctx, val);
             return -1;
         }
@@ -12550,9 +12551,25 @@ int JS_DefinePropertyValueValue(JSContext *ctx, JSValueConst this_obj,
     return ret;
 }
 
+/* Whether defining 'idx' with 'flags' only appends to a fast array, which is
+   how built-ins fill the arrays that they return. */
+static inline bool js_is_fast_append(JSValueConst obj, int64_t idx, int flags)
+{
+    JSObject *p;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return false;
+    p = JS_VALUE_GET_OBJ(obj);
+    return p->class_id == JS_CLASS_ARRAY && p->fast_array && p->extensible &&
+        idx == p->u.array.count && idx < INT32_MAX &&
+        (flags & JS_PROP_C_W_E) == JS_PROP_C_W_E;
+}
+
 int JS_DefinePropertyValueUint32(JSContext *ctx, JSValueConst this_obj,
                                  uint32_t idx, JSValue val, int flags)
 {
+    if (js_is_fast_append(this_obj, idx, flags))
+        return add_fast_array_element(ctx, JS_VALUE_GET_OBJ(this_obj), val, flags);
     return JS_DefinePropertyValueValue(ctx, this_obj, js_uint32(idx),
                                        val, flags);
 }
@@ -12560,6 +12577,8 @@ int JS_DefinePropertyValueUint32(JSContext *ctx, JSValueConst this_obj,
 int JS_DefinePropertyValueInt64(JSContext *ctx, JSValueConst this_obj,
                                 int64_t idx, JSValue val, int flags)
 {
+    if (js_is_fast_append(this_obj, idx, flags))
+        return add_fast_array_element(ctx, JS_VALUE_GET_OBJ(this_obj), val, flags);
     return JS_DefinePropertyValueValue(ctx, this_obj, js_int64(idx),
                                        val, flags);
 }
@@ -12597,8 +12616,8 @@ int JS_DefinePropertyGetSet(JSContext *ctx, JSValueConst this_obj,
 static int JS_CreateDataPropertyUint32(JSContext *ctx, JSValueConst this_obj,
                                        int64_t idx, JSValue val, int flags)
 {
-    return JS_DefinePropertyValueValue(ctx, this_obj, js_int64(idx),
-                                       val, flags | JS_PROP_CONFIGURABLE |
+    return JS_DefinePropertyValueInt64(ctx, this_obj, idx, val,
+                                       flags | JS_PROP_CONFIGURABLE |
                                        JS_PROP_ENUMERABLE | JS_PROP_WRITABLE);
 }
 
@@ -12608,6 +12627,8 @@ static int JS_DefinePropertyValueInt64Const(JSContext *ctx, JSValueConst this_ob
 {
     JSAtom atom;
     int ret;
+    if (js_is_fast_append(this_obj, idx, flags))
+        return add_fast_array_element(ctx, JS_VALUE_GET_OBJ(this_obj), js_dup(val), flags);
     atom = JS_ValueToAtom(ctx, js_int64(idx));
     if (unlikely(atom == JS_ATOM_NULL))
         return -1;
@@ -45041,6 +45062,8 @@ static JSValue js_array_every(JSContext *ctx, JSValueConst this_val,
     JSValueConst func, this_arg;
     int64_t len, k, n;
     int present;
+    JSValue *arrp;
+    uint32_t count32;
 
     ret = JS_UNDEFINED;
     val = JS_UNDEFINED;
@@ -45076,6 +45099,11 @@ static JSValue js_array_every(JSContext *ctx, JSValueConst this_val,
         ret = JS_ArraySpeciesCreate(ctx, obj, js_int64(len));
         if (JS_IsException(ret))
             goto exception;
+        if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len &&
+            js_is_fast_array(ctx, ret) &&
+            JS_VALUE_GET_OBJ(ret)->u.array.u1.size < len &&
+            expand_fast_array(ctx, JS_VALUE_GET_OBJ(ret), len))
+            goto exception;
         break;
     case special_filter:
         ret = JS_ArraySpeciesCreate(ctx, obj, js_int32(0));
@@ -45104,6 +45132,9 @@ static JSValue js_array_every(JSContext *ctx, JSValueConst this_val,
             val = JS_GetPropertyInt64(ctx, obj, k);
             if (JS_IsException(val))
                 goto exception;
+            present = true;
+        } else if (js_get_fast_array(ctx, obj, &arrp, &count32) && k < count32) {
+            val = js_dup(arrp[k]);
             present = true;
         } else {
             present = JS_TryGetPropertyInt64(ctx, obj, k, &val);
@@ -45583,6 +45614,8 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
     JSString *p = NULL;
     int64_t i, n;
     int c;
+    JSValue *arrp;
+    uint32_t count32;
 
     obj = JS_ToObject(ctx, this_val);
     if (js_get_length64(ctx, &n, obj))
@@ -45609,9 +45642,13 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
                 string_buffer_concat(b, p, 0, p->len);
             }
         }
-        el = JS_GetPropertyUint32(ctx, obj, i);
-        if (JS_IsException(el))
-            goto fail;
+        if (js_get_fast_array(ctx, obj, &arrp, &count32) && i < count32) {
+            el = js_dup(arrp[i]);
+        } else {
+            el = JS_GetPropertyUint32(ctx, obj, i);
+            if (JS_IsException(el))
+                goto fail;
+        }
         if (!JS_IsNull(el) && !JS_IsUndefined(el)) {
             if (toLocaleString) {
                 el = JS_ToLocaleStringFree(ctx, el);
@@ -51320,8 +51357,15 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
-static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
-                              int argc, JSValueConst *argv)
+typedef enum {
+    REGEXP_EXEC_MATCH, /* what exec() returns */
+    REGEXP_EXEC_TEXT,  /* the text that matched, or null */
+    REGEXP_EXEC_TEST,  /* true, or null */
+} JSRegExpExecEnum;
+
+static JSValue js_regexp_exec_internal(JSContext *ctx, JSValueConst this_val,
+                                       JSValueConst subject,
+                                       JSRegExpExecEnum wanted)
 {
     int rc, capture_count, alloc_count, shift, index, i, re_flags, prop_flags;
     JSRegExp *re = js_get_regexp(ctx, this_val, true);
@@ -51329,7 +51373,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     JSValue t, ret, str_val, obj, val, groups;
     JSValue indices, indices_groups;
     uint8_t *re_bytecode;
-    uint8_t **capture, *str_buf;
+    uint8_t **capture, *str_buf, *few_captures[16];
     int64_t last_index;
     const char *group_name_ptr;
     JSAtom group_name;
@@ -51338,7 +51382,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     if (!re)
         return JS_EXCEPTION;
 
-    str_val = JS_ToString(ctx, argv[0]);
+    str_val = JS_ToString(ctx, subject);
     if (JS_IsException(str_val))
         return JS_EXCEPTION;
 
@@ -51363,7 +51407,9 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     capture_count = lre_get_capture_count(re_bytecode);
     // capture[] also holds the registers
     alloc_count = lre_get_alloc_count(re_bytecode);
-    if (alloc_count > 0) {
+    if (alloc_count > 0 && alloc_count <= countof(few_captures)) {
+        capture = few_captures;
+    } else if (alloc_count > 0) {
         capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
         if (!capture)
             goto fail;
@@ -51405,6 +51451,12 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
             if (JS_SetProperty(ctx, this_val, JS_ATOM_lastIndex,
                                js_int32((capture[1] - str_buf) >> shift)) < 0)
                 goto fail;
+        }
+        if (wanted != REGEXP_EXEC_MATCH) {
+            ret = wanted == REGEXP_EXEC_TEST ? JS_TRUE :
+                js_sub_string(ctx, str, (capture[0] - str_buf) >> shift,
+                              (capture[1] - str_buf) >> shift);
+            goto fail;
         }
         group_name_ptr = lre_get_groupnames(re_bytecode);
         if (group_name_ptr) {
@@ -51539,8 +51591,15 @@ fail:
     JS_FreeValue(ctx, str_val);
     JS_FreeValue(ctx, groups);
     JS_FreeValue(ctx, obj);
-    js_free(ctx, capture);
+    if (capture != few_captures)
+        js_free(ctx, capture);
     return ret;
+}
+
+static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+{
+    return js_regexp_exec_internal(ctx, this_val, argv[0], REGEXP_EXEC_MATCH);
 }
 
 /* delete portions of a string that match a given regex */
@@ -51651,13 +51710,12 @@ fail:
     return JS_EXCEPTION;
 }
 
-static JSValue JS_RegExpExec(JSContext *ctx, JSValueConst r, JSValueConst s)
+/* 'method' is freed */
+static JSValue js_regexp_exec_by(JSContext *ctx, JSValue method, JSValueConst r,
+                                 JSValueConst s)
 {
-    JSValue method, ret;
+    JSValue ret;
 
-    method = JS_GetProperty(ctx, r, JS_ATOM_exec);
-    if (JS_IsException(method))
-        return method;
     if (JS_IsFunction(ctx, method)) {
         ret = JS_CallFree(ctx, method, r, 1, &s);
         if (JS_IsException(ret))
@@ -51672,18 +51730,47 @@ static JSValue JS_RegExpExec(JSContext *ctx, JSValueConst r, JSValueConst s)
     return js_regexp_exec(ctx, r, 1, &s);
 }
 
+static JSValue JS_RegExpExec(JSContext *ctx, JSValueConst r, JSValueConst s)
+{
+    JSValue method = JS_GetProperty(ctx, r, JS_ATOM_exec);
+
+    if (JS_IsException(method))
+        return method;
+    return js_regexp_exec_by(ctx, method, r, s);
+}
+
+/* Without the match object where the builtin exec() finds the match, as
+   nobody else gets to see that. */
+static JSValue js_regexp_exec_wanted(JSContext *ctx, JSValueConst r,
+                                     JSValueConst s, JSRegExpExecEnum wanted)
+{
+    JSValue method, ret;
+
+    method = JS_GetProperty(ctx, r, JS_ATOM_exec);
+    if (JS_IsException(method))
+        return method;
+    if (JS_IsCFunction(ctx, method, js_regexp_exec, 0)) {
+        JS_FreeValue(ctx, method);
+        return js_regexp_exec_internal(ctx, r, s, wanted);
+    }
+    ret = js_regexp_exec_by(ctx, method, r, s);
+    if (JS_IsException(ret) || JS_IsNull(ret))
+        return ret;
+    if (wanted == REGEXP_EXEC_TEXT) {
+        JSValue text = JS_ToStringFree(ctx, JS_GetPropertyInt64(ctx, ret, 0));
+        JS_FreeValue(ctx, ret);
+        return text;
+    }
+    JS_FreeValue(ctx, ret);
+    return JS_TRUE;
+}
+
 static JSValue js_regexp_test(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv)
 {
-    JSValue val;
-    bool ret;
+    JSValue ret = js_regexp_exec_wanted(ctx, this_val, argv[0], REGEXP_EXEC_TEST);
 
-    val = JS_RegExpExec(ctx, this_val, argv[0]);
-    if (JS_IsException(val))
-        return JS_EXCEPTION;
-    ret = !JS_IsNull(val);
-    JS_FreeValue(ctx, val);
-    return js_bool(ret);
+    return JS_IsNull(ret) ? JS_FALSE : ret;
 }
 
 static JSValue js_regexp_Symbol_match(JSContext *ctx, JSValueConst this_val,
@@ -51691,7 +51778,7 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, JSValueConst this_val,
 {
     // [Symbol.match](str)
     JSValueConst rx = this_val;
-    JSValue A, S, flags, result, matchStr;
+    JSValue A, S, flags, matchStr;
     int global, n, fullUnicode, isEmpty;
     JSString *p;
 
@@ -51700,8 +51787,6 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, JSValueConst this_val,
 
     A = JS_UNDEFINED;
     flags = JS_UNDEFINED;
-    result = JS_UNDEFINED;
-    matchStr = JS_UNDEFINED;
     S = JS_ToString(ctx, argv[0]);
     if (JS_IsException(S))
         goto exception;
@@ -51729,17 +51814,13 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, JSValueConst this_val,
             goto exception;
         n = 0;
         for(;;) {
-            JS_FreeValue(ctx, result);
-            result = JS_RegExpExec(ctx, rx, S);
-            if (JS_IsException(result))
-                goto exception;
-            if (JS_IsNull(result))
-                break;
-            matchStr = JS_ToStringFree(ctx, JS_GetPropertyInt64(ctx, result, 0));
+            matchStr = js_regexp_exec_wanted(ctx, rx, S, REGEXP_EXEC_TEXT);
             if (JS_IsException(matchStr))
                 goto exception;
+            if (JS_IsNull(matchStr))
+                break;
             isEmpty = JS_IsEmptyString(matchStr);
-            if (JS_SetPropertyInt64(ctx, A, n++, matchStr) < 0)
+            if (JS_CreateDataPropertyUint32(ctx, A, n++, matchStr, JS_PROP_THROW) < 0)
                 goto exception;
             if (isEmpty) {
                 int64_t thisIndex, nextIndex;
@@ -51757,14 +51838,12 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, JSValueConst this_val,
             A = JS_NULL;
         }
     }
-    JS_FreeValue(ctx, result);
     JS_FreeValue(ctx, flags);
     JS_FreeValue(ctx, S);
     return A;
 
 exception:
     JS_FreeValue(ctx, A);
-    JS_FreeValue(ctx, result);
     JS_FreeValue(ctx, flags);
     JS_FreeValue(ctx, S);
     return JS_EXCEPTION;
