@@ -22889,6 +22889,7 @@ typedef struct JSFunctionDef {
     bool has_parameter_expressions : 1; /* if true, an argument scope is created */
     bool has_use_strict : 1; /* to reject directive in special cases */
     bool has_eval_call : 1; /* true if the function contains a call to eval() */
+    bool has_init_check : 1; /* true if there may be a xxx_loc_check opcode */
     bool has_arguments_binding : 1; /* true if the 'arguments' binding is
                                    available in the function */
     bool has_this_binding : 1; /* true if the 'this' and new.target binding are
@@ -34676,10 +34677,12 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                     get_op = OP_get_arg;
                     var_idx -= ARGUMENT_VAR_OFFSET;
                 } else {
-                    if (s->vars[var_idx].is_lexical)
+                    if (s->vars[var_idx].is_lexical) {
                         get_op = OP_get_loc_check;
-                    else
+                        s->has_init_check = true;
+                    } else {
                         get_op = OP_get_loc;
+                    }
                 }
                 pos_next = optimize_scope_make_ref(ctx, s, bc, bc_buf, ls,
                                                    pos_next, get_op, var_idx);
@@ -34729,6 +34732,7 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                                 dbuf_putc(bc, OP_put_loc);
                         } else {
                             dbuf_putc(bc, OP_put_loc_check);
+                            s->has_init_check = true;
                         }
                     } else {
                         dbuf_putc(bc, OP_put_loc);
@@ -34736,6 +34740,7 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                 } else {
                     if (s->vars[var_idx].is_lexical) {
                         dbuf_putc(bc, OP_get_loc_check);
+                        s->has_init_check = true;
                     } else {
                         dbuf_putc(bc, OP_get_loc);
                     }
@@ -36501,6 +36506,157 @@ static void put_short_code(DynBuf *bc_out, int op, int idx)
     dbuf_put_u16(bc_out, idx);
 }
 
+/* Bits of the let, const and class variables that are initialized for certain:
+   'cur' at the current position, and where it is known for each label. */
+typedef struct {
+    int n_words;
+    uint32_t *cur;
+    uint32_t *at_label; /* n_words for each label */
+    uint8_t *has_label;
+    bool changed;
+} JSInitState;
+
+static void init_state_merge(JSInitState *st, int label)
+{
+    uint32_t *at = st->at_label + (size_t)label * st->n_words;
+    int i;
+
+    if (!st->has_label[label]) {
+        st->has_label[label] = true;
+        st->changed = true;
+        memcpy(at, st->cur, st->n_words * sizeof(at[0]));
+        return;
+    }
+    for (i = 0; i < st->n_words; i++) {
+        if (at[i] & ~st->cur[i]) {
+            at[i] &= st->cur[i];
+            st->changed = true;
+        }
+    }
+}
+
+/* Go through the code once. With 'n_checks', drop the checks that cannot fail
+   and count those that are left for each variable. */
+static void init_state_pass(JSFunctionDef *s, JSInitState *st,
+                            uint32_t *n_checks)
+{
+    uint8_t *bc_buf = s->byte_code.buf;
+    int pos, len, op, idx, label, bc_len = s->byte_code.size;
+    bool is_reachable = true, is_init;
+
+    memset(st->cur, 0, st->n_words * sizeof(st->cur[0]));
+    for (pos = 0; pos < bc_len; pos += len) {
+        op = bc_buf[pos];
+        len = opcode_info[op].size;
+        if (op == OP_label) {
+            label = get_u32(bc_buf + pos + 1);
+            if (is_reachable)
+                init_state_merge(st, label);
+            /* if nothing is known then only later code jumps here, and
+               another pass is made */
+            is_reachable = st->has_label[label];
+            if (is_reachable) {
+                memcpy(st->cur, st->at_label + (size_t)label * st->n_words,
+                       st->n_words * sizeof(st->cur[0]));
+            }
+            continue;
+        }
+        if (!is_reachable)
+            continue;
+        switch (opcode_info[op].fmt) {
+        case OP_FMT_label:
+        case OP_FMT_label_u16:
+            init_state_merge(st, get_u32(bc_buf + pos + 1));
+            break;
+        case OP_FMT_atom_label_u8:
+        case OP_FMT_atom_label_u16:
+            init_state_merge(st, get_u32(bc_buf + pos + 5));
+            break;
+        }
+        switch (op) {
+        case OP_goto:
+        case OP_ret:
+        case OP_return:
+        case OP_return_undef:
+        case OP_return_async:
+        case OP_throw:
+        case OP_throw_error:
+            is_reachable = false;
+            break;
+        case OP_set_loc_uninitialized:
+            idx = get_u16(bc_buf + pos + 1);
+            st->cur[idx >> 5] &= ~((uint32_t)1 << (idx & 31));
+            break;
+        case OP_get_loc_check:
+        case OP_put_loc_check:
+        case OP_put_loc_check_init:
+        case OP_put_loc:
+        case OP_set_loc:
+            idx = get_u16(bc_buf + pos + 1);
+            is_init = (st->cur[idx >> 5] >> (idx & 31)) & 1;
+            /* it goes on from here only if it is */
+            st->cur[idx >> 5] |= (uint32_t)1 << (idx & 31);
+            if (!n_checks)
+                break;
+            if (is_init && op == OP_get_loc_check)
+                bc_buf[pos] = OP_get_loc;
+            else if (is_init && op == OP_put_loc_check)
+                bc_buf[pos] = OP_put_loc;
+            else if (op != OP_put_loc && op != OP_set_loc)
+                n_checks[idx]++;
+            break;
+        }
+    }
+}
+
+/* A let, const or class variable is checked wherever it is used, which also
+   keeps resolve_labels() from finding what it has short code for. Most uses
+   come after the declaration on every way there; those need no check, and a
+   variable without any need not be marked as uninitialized either. */
+static __exception int remove_init_checks(JSContext *ctx, JSFunctionDef *s)
+{
+    JSInitState st;
+    uint32_t *n_checks;
+    uint8_t *mem;
+    size_t size;
+    int n_passes, pos, idx, bc_len = s->byte_code.size;
+
+    if (!s->has_init_check)
+        return 0;
+    st.n_words = (s->var_count + 31) >> 5;
+    size = ((size_t)s->label_count + 1) * st.n_words * sizeof(uint32_t);
+    if (size > 1024 * 1024)
+        return 0; /* it only makes code faster */
+    size += s->var_count * sizeof(uint32_t);
+    mem = js_mallocz(ctx, size + s->label_count);
+    if (!mem)
+        return -1;
+    n_checks = (uint32_t *)mem;
+    st.cur = n_checks + s->var_count;
+    st.at_label = st.cur + st.n_words;
+    st.has_label = mem + size;
+
+    n_passes = 0;
+    do {
+        if (++n_passes > 16)
+            goto done;
+        st.changed = false;
+        init_state_pass(s, &st, NULL);
+    } while (st.changed);
+    init_state_pass(s, &st, n_checks);
+
+    for (pos = 0; pos < bc_len; pos += opcode_info[s->byte_code.buf[pos]].size) {
+        if (s->byte_code.buf[pos] == OP_set_loc_uninitialized) {
+            idx = get_u16(s->byte_code.buf + pos + 1);
+            if (n_checks[idx] == 0 && !s->vars[idx].is_captured)
+                memset(s->byte_code.buf + pos, OP_nop, 3);
+        }
+    }
+done:
+    js_free(ctx, mem);
+    return 0;
+}
+
 /* peephole optimizations and resolve goto/labels */
 static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
 {
@@ -36613,6 +36769,9 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                performance */
             line_num = get_u32(bc_buf + pos + 1);
             col_num = get_u32(bc_buf + pos + 5);
+            break;
+
+        case OP_nop: /* see remove_init_checks() */
             break;
 
         case OP_label:
@@ -37799,6 +37958,9 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         printf("\n");
     }
 #endif
+
+    if (remove_init_checks(ctx, fd))
+        goto fail;
 
     if (resolve_labels(ctx, fd))
         goto fail;
