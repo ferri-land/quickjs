@@ -547,7 +547,7 @@ JS_EXTERN JSValue JS_NewNativeFunction(JSContext *ctx, JSNativeFunction *func,
                                        const char *name, size_t name_len,
                                        int length,
                                        int data_len, JSValueConst *data);
-// Gives a function of the host's that has no name, and that nothing else has
+// Gives a function of the host's whose name is empty, and that nothing else has
 // yet, that of the property it is about to be, as script does with what it
 // defines. 'flags' is JS_PROP_HAS_GET or JS_PROP_HAS_SET for an accessor's.
 // Leaves every other value as it is. Returns < 0 in case of exception.

@@ -59357,9 +59357,10 @@ int JS_NameFunction(JSContext *ctx, JSValueConst func, JSAtom name, int flags)
     if (JS_REF_COUNT(p) != 1 || !p->extensible)
         return 0;
     prs = find_own_property(&pr, p, JS_ATOM_name);
-    if (prs && ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL ||
-                JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_STRING ||
-                JS_VALUE_GET_STRING(pr->u.value)->len != 0))
+    /* one that has none at all had it deleted */
+    if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL ||
+        JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_STRING ||
+        JS_VALUE_GET_STRING(pr->u.value)->len != 0)
         return 0;
     name_str = js_get_function_name(ctx, name);
     if (flags & JS_PROP_HAS_GET)
@@ -59368,12 +59369,8 @@ int JS_NameFunction(JSContext *ctx, JSValueConst func, JSAtom name, int flags)
         name_str = JS_ConcatString3(ctx, "set ", name_str, "");
     if (JS_IsException(name_str))
         return -1;
-    if (prs) {
-        set_value(ctx, &pr->u.value, name_str);
-        return 0;
-    }
-    return JS_DefinePropertyValue(ctx, unsafe_unconst(func), JS_ATOM_name, name_str,
-                                  JS_PROP_CONFIGURABLE);
+    set_value(ctx, &pr->u.value, name_str);
+    return 0;
 }
 
 JSValueConst JS_GetCurrentFunction(JSContext *ctx)
