@@ -18795,6 +18795,79 @@ static int js_copy_shape(JSContext *ctx, JSObject *p, JSObject *src)
     return 1;
 }
 
+/* whether setting any of the names of 'sh' on an object with the prototype
+   'proto' does no more than to define it */
+static bool js_sets_as_defined(JSShape *sh, JSObject *proto)
+{
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSObject *p;
+    int i;
+
+    for (p = proto; p != NULL; p = p->shape->proto) {
+        if (p->is_exotic)
+            return false;
+        for (i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
+            if (find_own_property(&pr, p, prs->atom))
+                return false;
+        }
+    }
+    return true;
+}
+
+/* JS_CopyDataProperties() for a source that has its properties in its shape,
+   none of which is an array index. That is held, so that the names stay what
+   they were, whatever a setter of the target does to the source. */
+static int js_copy_plain_properties(JSContext *ctx, JSValue target,
+                                    JSValue source, JSObject *pexcl, bool setprop)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(source);
+    JSShape *sh = js_dup_shape(p->shape);
+    JSAtomKindEnum kind, other = JS_ATOM_KIND_STRING;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSValue val;
+    bool has_symbols = false;
+    int i, ret = 0;
+
+ again:
+    for (i = 0; i < sh->prop_count; i++) {
+        prs = &get_shape_prop(sh)[i];
+        if (prs->atom == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE))
+            continue;
+        kind = JS_AtomGetKind(ctx, prs->atom);
+        if (kind != other) {
+            has_symbols |= kind == JS_ATOM_KIND_SYMBOL;
+            continue;
+        }
+        if (pexcl && find_own_property(&pr, pexcl, prs->atom))
+            continue;
+        if (likely(p->shape == sh &&
+                   (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL))
+            val = js_dup(p->prop[i].u.value);
+        else
+            val = JS_GetProperty(ctx, source, prs->atom);
+        if (JS_IsException(val))
+            goto fail;
+        if (setprop)
+            ret = JS_SetProperty(ctx, target, prs->atom, val);
+        else
+            ret = JS_DefinePropertyValue(ctx, target, prs->atom, val,
+                                         JS_PROP_C_W_E);
+        if (ret < 0)
+            goto fail;
+    }
+    if (has_symbols && other == JS_ATOM_KIND_STRING) {
+        other = JS_ATOM_KIND_SYMBOL; /* they come after the strings */
+        goto again;
+    }
+    js_free_shape(ctx->rt, sh);
+    return 0;
+ fail:
+    js_free_shape(ctx->rt, sh);
+    return -1;
+}
+
 static __exception int JS_CopyDataProperties(JSContext *ctx,
                                              JSValue target,
                                              JSValue source,
@@ -18817,11 +18890,16 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
         pexcl = JS_VALUE_GET_OBJ(excluded);
 
     p = JS_VALUE_GET_OBJ(source);
-    if (!pexcl && !setprop) {
+    if (!pexcl && (!setprop ||
+                   (JS_VALUE_GET_OBJ(target)->shape->prop_count == 0 &&
+                    js_sets_as_defined(p->shape, JS_VALUE_GET_OBJ(target)->shape->proto)))) {
         ret = js_copy_shape(ctx, JS_VALUE_GET_OBJ(target), p);
         if (ret != 0)
             return ret < 0 ? -1 : 0;
     }
+    if (!p->is_exotic && p->shape->is_hashed && (!pexcl || !pexcl->is_exotic) &&
+        js_count_plain_names(ctx, p->shape) >= 0)
+        return js_copy_plain_properties(ctx, target, source, pexcl, setprop);
 
     gpn_flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK | JS_GPN_ENUM_ONLY;
     if (p->is_exotic) {
@@ -44612,12 +44690,21 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
 
 /* magic value: 0 = normal apply, 1 = apply for constructor, 2 =
    Reflect.apply */
+/* whether a fast array has an element for each index below its length */
+static bool js_array_is_full(JSValueConst arr)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(arr);
+
+    return JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
+        (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == p->u.array.count;
+}
+
 static JSValue js_function_apply(JSContext *ctx, JSValueConst this_val,
                                  int argc, JSValueConst *argv, int magic)
 {
     JSValueConst this_arg, array_arg;
-    uint32_t len;
-    JSValue *tab, ret;
+    uint32_t len, i;
+    JSValue *tab, ret, few_args[16];
 
     if (check_function(ctx, this_val))
         return JS_EXCEPTION;
@@ -44626,6 +44713,20 @@ static JSValue js_function_apply(JSContext *ctx, JSValueConst this_val,
     if ((JS_VALUE_GET_TAG(array_arg) == JS_TAG_UNDEFINED ||
          JS_VALUE_GET_TAG(array_arg) == JS_TAG_NULL) && magic != 2) {
         return JS_Call(ctx, this_val, this_arg, 0, NULL);
+    }
+    if (js_is_fast_array(ctx, unsafe_unconst(array_arg)) &&
+        JS_VALUE_GET_OBJ(array_arg)->u.array.count <= countof(few_args) &&
+        js_array_is_full(array_arg)) {
+        len = JS_VALUE_GET_OBJ(array_arg)->u.array.count;
+        for (i = 0; i < len; i++)
+            few_args[i] = js_dup(JS_VALUE_GET_OBJ(array_arg)->u.array.u.values[i]);
+        if (magic & 1)
+            ret = JS_CallConstructor2(ctx, this_val, this_arg, len, vc(few_args));
+        else
+            ret = JS_Call(ctx, this_val, this_arg, len, vc(few_args));
+        for (i = 0; i < len; i++)
+            JS_FreeValue(ctx, few_args[i]);
+        return ret;
     }
     tab = build_arg_list(ctx, &len, array_arg);
     if (!tab)
@@ -46646,6 +46747,17 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
         }
         count = max_int64(final - start, 0);
     }
+    if (js_has_default_species(ctx, obj) && js_array_is_full(obj)) {
+        /* the conversions above may have changed it */
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+
+        if (start + count <= p->u.array.count) {
+            arr = js_create_array(ctx, count, vc(p->u.array.u.values + start));
+            if (JS_IsException(arr))
+                goto exception;
+            goto copied;
+        }
+    }
     len_val = js_int64(count);
     arr = JS_ArraySpeciesCreate(ctx, obj, len_val);
     JS_FreeValue(ctx, len_val);
@@ -46689,6 +46801,7 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
     if (JS_SetProperty(ctx, arr, JS_ATOM_length, js_int64(n)) < 0)
         goto exception;
 
+ copied:
     if (splice) {
         new_len = len + item_count - del_count;
         if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len &&
