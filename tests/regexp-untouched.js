@@ -26,6 +26,7 @@ for (const source of sources) {
                 (regexp) => text.split(regexp, 0),
                 (regexp) => text.split(regexp, -1),
                 (regexp) => text.search(regexp),
+                (regexp) => regexp.global && [...text.matchAll(regexp)].map((found) => [found, found.index]),
                 ...withs.map((put) => (regexp) => text.replace(regexp, put)),
             ];
             for (const last of [0, 1, 3, -1, 100]) {

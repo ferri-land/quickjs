@@ -118,3 +118,17 @@ for (const at of [Date.UTC(2026, 2, 29, 0, 59), Date.UTC(2026, 9, 25, 0, 59), Da
         assert(new Date(before.getFullYear(), before.getMonth(), before.getDate(), before.getHours(), before.getMinutes()).getMinutes(), before.getMinutes());
     }
 }
+
+// flat
+assertArrayEquals([[1, 2], [3, [4]], 5].flat().slice(0, 3), [1, 2, 3]);
+assert([[1, [2, [3]]]].flat(Infinity).join(), "1,2,3");
+assert([[1, , 3], [, ]].flat().length, 2);
+assertArrayEquals([[], [], [1]].flat(), [1]);
+const same = [1, 2];
+assertArrayEquals([same, same].flat(), [1, 2, 1, 2]);
+class Holds extends Array {}
+assert(Holds.from([[1], [2]]).flat() instanceof Holds);
+assertArrayEquals([1, 2].flatMap((x) => [x, x * 2]), [1, 2, 2, 4]);
+const long = [1, 2];
+long.length = 4;
+assertArrayEquals([long, [3]].flat(), [1, 2, 3]);

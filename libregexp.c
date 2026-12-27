@@ -1650,6 +1650,11 @@ static bool re_need_check_adv_and_capture_init(bool *pneed_capture_init,
         case REOP_save_end:
         case REOP_save_reset:
             break;
+        case REOP_greedy_set:
+            /* what follows says the rest */
+            if (bc_buf[pos + 2] > 0)
+                need_check_adv = false;
+            break;
         case REOP_back_reference:
         case REOP_back_reference_i:
         case REOP_backward_back_reference:
@@ -1884,6 +1889,114 @@ static bool update_modifier(bool val, int add_mask, int remove_mask,
         val = false;
     return val;
 }
+
+#define RE_GREEDY_LEN 39
+#define RE_FIRST_LEN  33
+
+static bool is_line_terminator(uint32_t c);
+
+/* Whether the instruction at 'pc' takes one character and, if so, those of
+   Latin-1 that it takes. */
+static bool re_get_char_set(uint8_t *set, const uint8_t *pc, bool is_unicode)
+{
+    uint32_t c, c1, low, high;
+    int i, n;
+    bool is_in;
+
+    memset(set, 0, 256 / 8);
+    n = 0;
+    switch(*pc) {
+    case REOP_range:
+    case REOP_range_i:
+    case REOP_range32:
+    case REOP_range32_i:
+        n = get_u16(pc + 1);
+        break;
+    case REOP_char:
+    case REOP_char_i:
+    case REOP_dot:
+    case REOP_any:
+    case REOP_space:
+    case REOP_not_space:
+        break;
+    default:
+        return false;
+    }
+    for(c = 0; c < 256; c++) {
+        is_in = false;
+        switch(*pc) {
+        case REOP_char:
+            is_in = (c == get_u16(pc + 1));
+            break;
+        case REOP_char_i:
+            is_in = ((uint32_t)lre_canonicalize(c, is_unicode) == get_u16(pc + 1));
+            break;
+        case REOP_dot:
+            is_in = !is_line_terminator(c);
+            break;
+        case REOP_any:
+            is_in = true;
+            break;
+        case REOP_space:
+            is_in = lre_is_space(c);
+            break;
+        case REOP_not_space:
+            is_in = !lre_is_space(c);
+            break;
+        default:
+            c1 = *pc == REOP_range_i || *pc == REOP_range32_i ?
+                (uint32_t)lre_canonicalize(c, is_unicode) : c;
+            for(i = 0; i < n && !is_in; i++) {
+                if (*pc == REOP_range32 || *pc == REOP_range32_i) {
+                    is_in = c1 >= get_u32(pc + 3 + i * 8) &&
+                        c1 <= get_u32(pc + 7 + i * 8);
+                    continue;
+                }
+                low = get_u16(pc + 3 + i * 4);
+                high = get_u16(pc + 5 + i * 4);
+                /* 0xffff stands for all that is beyond */
+                is_in = c1 >= low && (c1 <= high || high == 0xffff);
+            }
+            break;
+        }
+        if (is_in)
+            set[c >> 3] |= 1 << (c & 7);
+    }
+    return true;
+}
+
+static int re_char_op_len(const uint8_t *pc)
+{
+    int len = reopcode_info[*pc].size;
+
+    if (*pc == REOP_range || *pc == REOP_range_i)
+        len += get_u16(pc + 1) * 4;
+    else if (*pc == REOP_range32 || *pc == REOP_range32_i)
+        len += get_u16(pc + 1) * 8;
+    return len;
+}
+
+/* The loop from 'start' to the end of the code repeats what 'atom', of 'len'
+   bytes, takes. If that is one character, put the instruction before it that
+   does it in one go. */
+static int re_emit_greedy_set(REParseState *s, int start, const uint8_t *set,
+                              int quant_min)
+{
+    int loop_len = s->byte_code.size - start;
+    uint8_t *p;
+
+    if (dbuf_error(&s->byte_code) ||
+        dbuf_insert(&s->byte_code, start, RE_GREEDY_LEN))
+        return -1;
+    p = s->byte_code.buf + start;
+    p[0] = REOP_greedy_set;
+    p[1] = 0; /* register, see compute_register_count() */
+    p[2] = quant_min;
+    memcpy(p + 3, set, 256 / 8);
+    put_u32(p + 3 + 256 / 8, loop_len);
+    return 0;
+}
+
 
 static int re_parse_term(REParseState *s, bool is_backward_dir)
 {
@@ -2302,9 +2415,10 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                 return re_parse_error(s, "nothing to repeat");
             }
             {
-                bool need_capture_init, add_zero_advance_check;
-                int len, pos;
-                
+                bool need_capture_init, add_zero_advance_check, is_simple;
+                int len, pos, loop_start;
+                uint8_t set[256 / 8];
+
                 /* the spec tells that if there is no advance when
                    running the atom after the first quant_min times,
                    then there is no match. We remove this test when we
@@ -2330,6 +2444,11 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                 }
 
                 len = s->byte_code.size - last_atom_start;
+                loop_start = last_atom_start;
+                is_simple = greedy && quant_max == INT32_MAX && quant_min <= 1 &&
+                    !dbuf_error(&s->byte_code) &&
+                    re_get_char_set(set, s->byte_code.buf + last_atom_start, s->is_unicode) &&
+                    re_char_op_len(s->byte_code.buf + last_atom_start) == len;
                 if (quant_min == 0) {
                     /* need to reset the capture in case the atom is
                        not executed */
@@ -2403,6 +2522,8 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                         re_emit_goto_u8_u32(s, (add_zero_advance_check ? REOP_loop_check_adv_split_next_first : REOP_loop_split_next_first) - greedy, 0, quant_max - quant_min, last_atom_start);
                     }
                 }
+                if (is_simple && re_emit_greedy_set(s, loop_start, set, quant_min))
+                    goto out_of_memory;
                 last_atom_start = -1;
             }
             break;
@@ -2519,6 +2640,15 @@ static int compute_register_count(uint8_t *bc_buf, int bc_buf_len)
                 stack_size_max = stack_size;
             }
             break;
+        case REOP_greedy_set:
+            /* one of its own, that nobody needs when it is done */
+            bc_buf[pos + 1] = stack_size;
+            if (stack_size + 1 > stack_size_max) {
+                if (stack_size + 1 > REGISTER_COUNT_MAX)
+                    return -1;
+                stack_size_max = stack_size + 1;
+            }
+            break;
         case REOP_check_advance:
         case REOP_loop:
         case REOP_loop_split_goto_first:
@@ -2565,6 +2695,69 @@ static void *lre_bytecode_realloc(void *opaque, void *ptr, size_t size)
     } else {
         return lre_realloc(opaque, ptr, size);
     }
+}
+
+/* the loop that a search begins with */
+#define RE_SEARCH_LEN (5 + 1 + 5)
+
+/* Adds what can come first from 'pc' on. False if that may be anything, or
+   nothing: a match need not begin with a character. */
+static bool re_collect_first(uint8_t *set, const uint8_t *pc, int *psteps,
+                             bool is_unicode)
+{
+    uint8_t one[256 / 8];
+    int i;
+
+    while (--*psteps >= 0) {
+        switch (*pc) {
+        case REOP_save_start:
+        case REOP_save_end:
+        case REOP_save_reset:
+        case REOP_greedy_set:
+            pc += reopcode_info[*pc].size;
+            break;
+        case REOP_goto:
+            pc += 5 + (int)get_u32(pc + 1);
+            break;
+        case REOP_split_goto_first:
+        case REOP_split_next_first:
+            if (!re_collect_first(set, pc + 5 + (int)get_u32(pc + 1), psteps,
+                                  is_unicode))
+                return false;
+            pc += 5;
+            break;
+        case REOP_dot:
+        case REOP_any:
+            return false;
+        default:
+            if (!re_get_char_set(one, pc, is_unicode))
+                return false;
+            for(i = 0; i < countof(one); i++)
+                set[i] |= one[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Say at 'pos' what a match begins with, unless that is plain to see or
+   nothing in particular. Nothing jumps over that place but the search, to it. */
+static int re_emit_first_set(REParseState *s, int pos)
+{
+    uint8_t set[256 / 8] = { 0 };
+    const uint8_t *pc = s->byte_code.buf + pos;
+    int steps = 64;
+
+    while (*pc == REOP_save_start || *pc == REOP_save_reset)
+        pc += reopcode_info[*pc].size;
+    if (*pc == REOP_char || *pc == REOP_line_start ||
+        !re_collect_first(set, s->byte_code.buf + pos, &steps, s->is_unicode))
+        return 0;
+    if (dbuf_insert(&s->byte_code, pos, RE_FIRST_LEN))
+        return -1;
+    s->byte_code.buf[pos] = REOP_first_set;
+    memcpy(s->byte_code.buf + pos + 1, set, countof(set));
+    return 0;
 }
 
 /* 'buf' must be a zero terminated UTF-8 string of length buf_len.
@@ -2633,6 +2826,11 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
     }
 
     if (dbuf_error(&s->byte_code)) {
+        re_parse_out_of_memory(s);
+        goto error;
+    }
+
+    if (!is_sticky && re_emit_first_set(s, RE_HEADER_LEN + RE_SEARCH_LEN)) {
         re_parse_out_of_memory(s);
         goto error;
     }
@@ -2760,6 +2958,7 @@ typedef enum {
     RE_EXEC_STATE_SPLIT,
     RE_EXEC_STATE_LOOKAHEAD,
     RE_EXEC_STATE_NEGATIVE_LOOKAHEAD,
+    RE_EXEC_STATE_GREEDY, /* of a REOP_greedy_set, which is where 'pc' is */
 } REExecStateEnum;
 
 #if INTPTR_MAX >= INT64_MAX
@@ -2826,13 +3025,30 @@ static no_inline int stack_realloc(REExecContext *s, size_t n)
 }
 
 /* return 1 if match, 0 if not match or < 0 if error. */
+/* The last place from 'cptr' down to 'start' where what follows a greedy loop
+   may go on: if that is a character, only where it stands. */
+static inline const uint8_t *lre_greedy_back(const uint8_t *pc, const uint8_t *cptr,
+                                             const uint8_t *start, const uint8_t *end)
+{
+    uint32_t c;
+
+    while (*pc == REOP_save_start || *pc == REOP_save_end)
+        pc += 2;
+    if (*pc == REOP_char) {
+        c = get_u16(pc + 1);
+        while (cptr > start && (cptr == end || *cptr != c))
+            cptr--;
+    }
+    return cptr;
+}
+
 static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                                    const uint8_t *pc, const uint8_t *cptr)
 {
     int opcode;
     int cbuf_type;
     uint32_t val, c, idx;
-    const uint8_t *cbuf_end;
+    const uint8_t *cbuf_end, *cbuf_start;
     StackElem *sp, *bp, *stack_end;
 #ifdef DUMP_EXEC
     const uint8_t *pc_start = pc; /* TEST */
@@ -2920,6 +3136,18 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                 type = sp[-1].bp.type;
                 bp = s->stack_buf + sp[-1].bp.val;
                 sp -= 3;
+                if (type == RE_EXEC_STATE_GREEDY) {
+                    /* one character less, and again while there are more */
+                    cbuf_start = capture[2 * s->capture_count + pc[1]];
+                    pc += RE_GREEDY_LEN + (int)get_u32(pc + RE_GREEDY_LEN - 4);
+                    cptr = lre_greedy_back(pc, cptr - 1, cbuf_start, cbuf_end);
+                    if (cptr > cbuf_start) {
+                        sp[1].ptr = (uint8_t *)cptr;
+                        sp += 3;
+                        bp = sp;
+                    }
+                    break;
+                }
                 if (type != RE_EXEC_STATE_LOOKAHEAD)
                     break;
             }
@@ -2996,6 +3224,40 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
             }
             if (val != c)
                 goto no_match;
+            break;
+        case REOP_first_set:
+            pc += RE_FIRST_LEN - 1;
+            break;
+        case REOP_greedy_set:
+            if (cbuf_type != 0) {
+                pc += RE_GREEDY_LEN - 1;
+                break;
+            }
+            cbuf_start = cptr;
+            while (cptr < cbuf_end && (pc[2 + (*cptr >> 3)] & (1 << (*cptr & 7))))
+                cptr++;
+            if (cptr - cbuf_start < pc[1])
+                goto no_match;
+            cbuf_start += pc[1];
+            {
+                const uint8_t *op = pc - 1;
+
+                idx = 2 * s->capture_count + op[1];
+                pc = op + RE_GREEDY_LEN + (int)get_u32(op + RE_GREEDY_LEN - 4);
+                cptr = lre_greedy_back(pc, cptr, cbuf_start, cbuf_end);
+                if (cptr > cbuf_start) {
+                    SAVE_CAPTURE(idx, (uint8_t *)cbuf_start);
+                    CHECK_STACK_SPACE(3);
+                    sp[0].ptr = (uint8_t *)op;
+                    sp[1].ptr = (uint8_t *)cptr;
+                    sp[2].bp.val = bp - s->stack_buf;
+                    sp[2].bp.type = RE_EXEC_STATE_GREEDY;
+                    sp += 3;
+                    bp = sp;
+                }
+            }
+            if (lre_poll_timeout(s))
+                return LRE_RET_TIMEOUT;
             break;
         case REOP_split_goto_first:
         case REOP_split_next_first:
@@ -3389,64 +3651,10 @@ typedef enum {
 typedef struct {
     REFirstEnum type;
     uint32_t c;
-    uint8_t set[256 / 8];
+    const uint8_t *set;
 } REFirst;
 
-static void lre_set_add(uint8_t *set, uint32_t low, uint32_t high)
-{
-    for (; low <= high && low <= 0xff; low++)
-        set[low >> 3] |= 1 << (low & 7);
-}
-
-/* Adds what can come first from 'pc' on. False if that may be anything, or
-   nothing: a match need not begin with a character. */
-static bool lre_collect_first(uint8_t *set, const uint8_t *pc, int *psteps)
-{
-    uint32_t c;
-    int i, n;
-
-    while (--*psteps >= 0) {
-        switch (*pc) {
-        case REOP_save_start:
-        case REOP_save_end:
-            pc += 2;
-            break;
-        case REOP_save_reset:
-            pc += 3;
-            break;
-        case REOP_goto:
-            pc += 5 + (int)get_u32(pc + 1);
-            break;
-        case REOP_split_goto_first:
-        case REOP_split_next_first:
-            if (!lre_collect_first(set, pc + 5 + (int)get_u32(pc + 1), psteps))
-                return false;
-            pc += 5;
-            break;
-        case REOP_char:
-            c = get_u16(pc + 1);
-            lre_set_add(set, c, c);
-            return true;
-        case REOP_char_i:
-            c = get_u16(pc + 1) | 0x20;
-            if (c < 'a' || c > 'z')
-                return false;
-            lre_set_add(set, c, c);
-            lre_set_add(set, c & ~0x20, c & ~0x20);
-            return true;
-        case REOP_range:
-            n = get_u16(pc + 1);
-            for (i = 0; i < n; i++)
-                lre_set_add(set, get_u16(pc + 3 + 4 * i), get_u16(pc + 5 + 4 * i));
-            return true;
-        default:
-            return false;
-        }
-    }
-    return false;
-}
-
-/* Only what the first instructions tell, as this is found out each time. */
+/* Only what the first instructions tell, as this is asked each time. */
 static void lre_get_first(REFirst *f, const REExecContext *s, const uint8_t *pc)
 {
     f->type = RE_FIRST_ANY;
@@ -3473,14 +3681,10 @@ static void lre_get_first(REFirst *f, const REExecContext *s, const uint8_t *pc)
             if (s->cbuf_type == 0 && f->c >= 'a' && f->c <= 'z')
                 f->type = RE_FIRST_LETTER;
             return;
-        case REOP_range:
-        case REOP_split_goto_first:
-        case REOP_split_next_first:
+        case REOP_first_set:
             if (s->cbuf_type == 0) {
-                int steps = 32;
-                memset(f->set, 0, sizeof(f->set));
-                if (lre_collect_first(f->set, pc, &steps))
-                    f->type = RE_FIRST_SET;
+                f->type = RE_FIRST_SET;
+                f->set = pc + 1;
             }
             return;
         default:
@@ -3529,7 +3733,7 @@ static const uint8_t *lre_find_first(const REFirst *f, const REExecContext *s,
 static int lre_exec_search(REExecContext *s, uint8_t **capture,
                            const uint8_t *pc, const uint8_t *cptr)
 {
-    const uint8_t *body = pc + 5 + 1 + 5;
+    const uint8_t *body = pc + RE_SEARCH_LEN;
     REFirst first;
     int ret;
 

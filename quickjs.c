@@ -1133,6 +1133,7 @@ struct JSObject {
     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
     uint8_t has_bare_stack : 1; /* error whose stack has no first line yet */
+    uint8_t is_host_error : 1; /* see JS_SetHostError() */
     uint8_t inline_props : 5; /* room behind the object, see js_props_behind() */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
@@ -6857,6 +6858,7 @@ static JSValue js_new_object_with_room(JSContext *ctx, JSShape *sh,
     p->is_constructor = 0;
     p->is_uncatchable_error = 0;
     p->has_bare_stack = 0;
+    p->is_host_error = 0;
     p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
     p->is_prototype = 0;
@@ -13274,6 +13276,12 @@ bool JS_IsDataView(JSValueConst val)
 bool JS_IsError(JSValueConst val)
 {
     return JS_CLASS_ERROR == JS_GetClassID(val);
+}
+
+void JS_SetHostError(JSValueConst obj)
+{
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)
+        JS_VALUE_GET_OBJ(obj)->is_host_error = 1;
 }
 
 /* used to avoid catching interrupt exceptions */
@@ -45037,7 +45045,11 @@ static const JSCFunctionListEntry js_error_proto_funcs[] = {
 static JSValue js_error_isError(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv)
 {
-    return js_bool(JS_IsError(argv[0]));
+    JSObject *p = object_or_null(argv[0]);
+
+    return js_bool(p && (p->class_id == JS_CLASS_ERROR ||
+                         p->class_id == JS_CLASS_DOM_EXCEPTION ||
+                         p->is_host_error));
 }
 
 static JSValue js_error_get_stackTraceLimit(JSContext *ctx, JSValueConst this_val)
@@ -46877,8 +46889,22 @@ static int64_t JS_FlattenIntoArray(JSContext *ctx, JSValueConst target,
             if (is_array < 0)
                 goto fail;
             if (is_array) {
+                JSValue *values;
+                uint32_t count;
+
                 if (js_get_length64(ctx, &elementLen, element) < 0)
                     goto fail;
+                if (depth == 1 && js_get_fast_array(ctx, element, &values, &count) &&
+                    count == elementLen) {
+                    present = js_append_values(ctx, target, targetIndex, values, count);
+                    if (present < 0)
+                        goto fail;
+                    if (present) {
+                        targetIndex += count;
+                        JS_FreeValue(ctx, element);
+                        continue;
+                    }
+                }
                 targetIndex = JS_FlattenIntoArray(ctx, target, element,
                                                   elementLen, targetIndex,
                                                   depth - 1,
@@ -52996,6 +53022,7 @@ static JSValue js_regexp_Symbol_matchAll(JSContext *ctx, JSValueConst this_val,
     JSString *strp;
     int64_t lastIndex;
     JSRegExpStringIteratorData *it;
+    int re_flags;
 
     if (!JS_IsObject(R))
         return JS_ThrowTypeErrorNotAnObject(ctx);
@@ -53011,9 +53038,31 @@ static JSValue js_regexp_Symbol_matchAll(JSContext *ctx, JSValueConst this_val,
     C = JS_SpeciesConstructor(ctx, R, ctx->regexp_ctor);
     if (JS_IsException(C))
         goto exception;
+    if (js_same_value(ctx, C, ctx->regexp_ctor) &&
+        js_is_untouched_regexp(ctx, R)) {
+        /* another of the same, which needs not be compiled again */
+        JSObject *p = JS_VALUE_GET_OBJ(R);
+        JSRegExp *re = &p->u.regexp;
+
+        re_flags = lre_get_flags(str8(re->bytecode));
+        lastIndex = max_int(JS_VALUE_GET_INT(p->prop[0].u.value), 0);
+        matcher = js_regexp_constructor_internal(ctx, JS_UNDEFINED,
+                                                 js_dup(JS_MKPTR(JS_TAG_STRING, re->pattern)),
+                                                 js_dup(JS_MKPTR(JS_TAG_STRING, re->bytecode)));
+        if (JS_IsException(matcher))
+            goto exception;
+        goto has_matcher;
+    }
     flags = JS_ToStringFree(ctx, JS_GetProperty(ctx, R, JS_ATOM_flags));
     if (JS_IsException(flags))
         goto exception;
+    strp = JS_VALUE_GET_STRING(flags);
+    re_flags = 0;
+    if (string_indexof_char(strp, 'g', 0) >= 0)
+        re_flags |= LRE_FLAG_GLOBAL;
+    if (string_indexof_char(strp, 'u', 0) >= 0 ||
+        string_indexof_char(strp, 'v', 0) >= 0)
+        re_flags |= LRE_FLAG_UNICODE;
     args[0] = R;
     args[1] = flags;
     matcher = JS_CallConstructor(ctx, C, 2, args);
@@ -53022,6 +53071,7 @@ static JSValue js_regexp_Symbol_matchAll(JSContext *ctx, JSValueConst this_val,
     if (JS_ToLengthFree(ctx, &lastIndex,
                         JS_GetProperty(ctx, R, JS_ATOM_lastIndex)))
         goto exception;
+ has_matcher:
     if (JS_SetProperty(ctx, matcher, JS_ATOM_lastIndex, js_int64(lastIndex)) < 0)
         goto exception;
 
@@ -53033,10 +53083,8 @@ static JSValue js_regexp_Symbol_matchAll(JSContext *ctx, JSValueConst this_val,
         goto exception;
     it->iterating_regexp = matcher;
     it->iterated_string = S;
-    strp = JS_VALUE_GET_STRING(flags);
-    it->global = string_indexof_char(strp, 'g', 0) >= 0;
-    it->unicode = string_indexof_char(strp, 'u', 0) >= 0 ||
-                  string_indexof_char(strp, 'v', 0) >= 0;
+    it->global = (re_flags & LRE_FLAG_GLOBAL) != 0;
+    it->unicode = (re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
     it->done = false;
     JS_SetOpaqueInternal(iter, it);
 

@@ -70,4 +70,10 @@ DEF(set_char_pos, 2) /* store the character position to a register */
 DEF(check_advance, 2) /* check that the register is different from the character position */
 DEF(prev, 1) /* go to the previous char */
 
+/* over Latin-1 text what follows, a greedy loop over one of a set of
+   characters, in one go: register, 0 or 1 as the least number of them, bitmap
+   of the set, length of the loop. No effect on other text. */
+DEF(greedy_set, 39)
+/* what a match has to begin with in Latin-1 text: a bitmap. No effect. */
+DEF(first_set, 33)
 #endif /* DEF */
