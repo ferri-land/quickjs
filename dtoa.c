@@ -1209,15 +1209,15 @@ static inline uint64_t mul_high_round(uint64_t a, uint64_t b)
 static bool grisu_round(char *last, uint64_t distance, uint64_t interval,
                         uint64_t rest, uint64_t ten_kappa, uint64_t unit)
 {
-    uint64_t near = distance - unit, far = distance + unit;
+    uint64_t below = distance - unit, above = distance + unit;
 
-    while (rest < near && interval - rest >= ten_kappa &&
-           (rest + ten_kappa < near || near - rest >= rest + ten_kappa - near)) {
+    while (rest < below && interval - rest >= ten_kappa &&
+           (rest + ten_kappa < below || below - rest >= rest + ten_kappa - below)) {
         (*last)--;
         rest += ten_kappa;
     }
-    if (rest < far && interval - rest >= ten_kappa &&
-        (rest + ten_kappa < far || far - rest > rest + ten_kappa - far))
+    if (rest < above && interval - rest >= ten_kappa &&
+        (rest + ten_kappa < above || above - rest > rest + ten_kappa - above))
         return false;
     return 2 * unit <= rest && rest <= interval - 4 * unit;
 }
