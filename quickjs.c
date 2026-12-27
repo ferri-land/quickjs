@@ -506,10 +506,12 @@ typedef struct {
 } JSBigIntBuf;
 
 typedef enum {
-    JS_AUTOINIT_ID_PROTOTYPE,
+    /* no more than four: they are kept in the two bits that a pointer to a
+       realm has free, and it has no more of them where memory is aligned to
+       four bytes */
+    JS_AUTOINIT_ID_PROTOTYPE, /* or bytecode, if there is an opaque */
     JS_AUTOINIT_ID_MODULE_NS,
     JS_AUTOINIT_ID_PROP,
-    JS_AUTOINIT_ID_BYTECODE,
     JS_AUTOINIT_ID_HOST, /* see JS_DefineLazyProperty() */
 } JSAutoInitIDEnum;
 
@@ -7736,12 +7738,12 @@ JSValue JS_NewCFunctionData(JSContext *ctx, JSCFunctionData *func,
 
 static JSContext *js_autoinit_get_realm(JSProperty *pr)
 {
-    return (JSContext *)(pr->u.init.realm_and_id & ~(uintptr_t)7);
+    return (JSContext *)(pr->u.init.realm_and_id & ~(uintptr_t)3);
 }
 
 static JSAutoInitIDEnum js_autoinit_get_id(JSProperty *pr)
 {
-    return pr->u.init.realm_and_id & 7;
+    return pr->u.init.realm_and_id & 3;
 }
 
 static void js_autoinit_free(JSRuntime *rt, JSProperty *pr)
@@ -10321,11 +10323,18 @@ static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
 /* return the value associated to the autoinit property or an exception */
 typedef JSValue JSAutoInitFunc(JSContext *ctx, JSObject *p, JSAtom atom, void *opaque);
 
+static JSValue js_autoinit_prototype(JSContext *ctx, JSObject *p, JSAtom atom,
+                                     void *opaque)
+{
+    if (opaque)
+        return js_bytecode_autoinit(ctx, p, atom, opaque);
+    return js_instantiate_prototype(ctx, p, atom, opaque);
+}
+
 static JSAutoInitFunc *const js_autoinit_func_table[] = {
-    js_instantiate_prototype, /* JS_AUTOINIT_ID_PROTOTYPE */
+    js_autoinit_prototype, /* JS_AUTOINIT_ID_PROTOTYPE */
     js_module_ns_autoinit, /* JS_AUTOINIT_ID_MODULE_NS */
     JS_InstantiateFunctionListItem2, /* JS_AUTOINIT_ID_PROP */
-    js_bytecode_autoinit, /* JS_AUTOINIT_ID_BYTECODE */
 };
 
 static bool js_is_lazy_property(JSProperty *pr, JSShapeProperty *prs)
@@ -12846,8 +12855,8 @@ static int JS_DefineAutoInitProperty(JSContext *ctx, JSValueConst this_obj,
     if (unlikely(!pr))
         return -1;
     pr->u.init.realm_and_id = (uintptr_t)JS_DupContext(ctx);
-    assert((pr->u.init.realm_and_id & 7) == 0);
-    assert(id <= 7);
+    assert((pr->u.init.realm_and_id & 3) == 0);
+    assert(id <= 3);
     pr->u.init.realm_and_id |= id;
     pr->u.init.opaque = opaque;
     return true;
@@ -62685,10 +62694,10 @@ int JS_AddIntrinsicBaseObjects(JSContext *ctx)
         JS_FreeValue(ctx, setter);
     }
     ctx->iterator_ctor = obj2;
-    JS_DefineAutoInitProperty(ctx, obj2, JS_ATOM_zip, JS_AUTOINIT_ID_BYTECODE,
+    JS_DefineAutoInitProperty(ctx, obj2, JS_ATOM_zip, JS_AUTOINIT_ID_PROTOTYPE,
                               (void *)(uintptr_t)JS_BUILTIN_ITERATOR_ZIP,
                               JS_PROP_WRITABLE|JS_PROP_CONFIGURABLE);
-    JS_DefineAutoInitProperty(ctx, obj2, JS_ATOM_zipKeyed, JS_AUTOINIT_ID_BYTECODE,
+    JS_DefineAutoInitProperty(ctx, obj2, JS_ATOM_zipKeyed, JS_AUTOINIT_ID_PROTOTYPE,
                               (void *)(uintptr_t)JS_BUILTIN_ITERATOR_ZIP_KEYED,
                               JS_PROP_WRITABLE|JS_PROP_CONFIGURABLE);
 
@@ -62721,7 +62730,7 @@ int JS_AddIntrinsicBaseObjects(JSContext *ctx)
         return -1;
     ctx->array_ctor = obj1;
     JS_DefineAutoInitProperty(ctx, obj1, JS_ATOM_fromAsync,
-                              JS_AUTOINIT_ID_BYTECODE,
+                              JS_AUTOINIT_ID_PROTOTYPE,
                               (void *)(uintptr_t)JS_BUILTIN_ARRAY_FROMASYNC,
                               JS_PROP_WRITABLE|JS_PROP_CONFIGURABLE);
 
