@@ -1308,6 +1308,17 @@ JS_EXTERN bool JS_ReleaseArrayBuffer(JSRuntime *rt, JSValueConst obj,
 JS_EXTERN uint8_t *JS_GetArrayBuffer(JSContext *ctx, size_t *psize, JSValueConst obj);
 JS_EXTERN bool JS_IsArrayBuffer(JSValueConst obj);
 // returns true or false if obj is an ArrayBuffer, -1 otherwise
+// Where the memory of an ArrayBuffer of either kind, a TypedArray or a DataView
+// is. The properties of the same names do for no address: a script may define
+// its own. Good until a script runs.
+typedef struct JSBufferView {
+    JSValueConst buffer; // what the view is of, or the buffer itself
+    uint8_t *data;       // of the view; NULL if detached or out of bounds
+    size_t byte_offset;
+    size_t byte_length;  // 0 if detached or out of bounds
+} JSBufferView;
+// Returns false for what is none of these.
+JS_EXTERN bool JS_GetBufferView(JSValueConst obj, JSBufferView *view);
 // whether a TypedArray or DataView was made without a length on a resizable
 // buffer, and so follows that
 JS_EXTERN bool JS_IsLengthTracking(JSValueConst obj);

@@ -64518,6 +64518,50 @@ static bool dataview_is_oob(JSObject *p)
     return (int64_t)ta->offset + ta->length > abuf->byte_length;
 }
 
+bool JS_GetBufferView(JSValueConst obj, JSBufferView *view)
+{
+    JSArrayBuffer *abuf;
+    JSTypedArray *ta;
+    JSObject *p;
+
+    memset(view, 0, sizeof(*view));
+    view->buffer = JS_UNDEFINED;
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return false;
+    p = JS_VALUE_GET_OBJ(obj);
+    if (p->class_id == JS_CLASS_ARRAY_BUFFER ||
+        p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER) {
+        abuf = p->u.array_buffer;
+        view->buffer = obj;
+        if (!abuf->detached) {
+            view->data = abuf->data;
+            view->byte_length = abuf->byte_length;
+        }
+        return true;
+    }
+    if (p->class_id == JS_CLASS_DATAVIEW) {
+        ta = p->u.typed_array;
+        if (!dataview_is_oob(p)) {
+            abuf = ta->buffer->u.array_buffer;
+            view->byte_length = ta->track_rab ?
+                abuf->byte_length - ta->offset : ta->length;
+        }
+    } else if (is_typed_array(p->class_id)) {
+        ta = p->u.typed_array;
+        if (!typed_array_is_oob(p))
+            view->byte_length = (size_t)p->u.array.count << typed_array_size_log2(p->class_id);
+    } else {
+        return false;
+    }
+    view->buffer = JS_MKPTR(JS_TAG_OBJECT, ta->buffer);
+    abuf = ta->buffer->u.array_buffer;
+    if (!abuf->detached && ta->offset <= abuf->byte_length) {
+        view->byte_offset = ta->offset;
+        view->data = abuf->data + ta->offset;
+    }
+    return true;
+}
+
 static JSObject *get_dataview(JSContext *ctx, JSValueConst this_val)
 {
     JSObject *p;
