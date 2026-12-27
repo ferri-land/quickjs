@@ -1181,6 +1181,10 @@ JS_EXTERN bool JS_IsRegExp(JSValueConst val);
 JS_EXTERN bool JS_IsMap(JSValueConst val);
 JS_EXTERN bool JS_IsSet(JSValueConst val);
 JS_EXTERN bool JS_IsWeakRef(JSValueConst val);
+// new WeakRef(obj), in a context without that too, and with no prototype. What
+// it refers to is undefined once that is gone.
+JS_EXTERN JSValue JS_NewWeakRef(JSContext *ctx, JSValueConst obj);
+JS_EXTERN JSValue JS_GetWeakRefTarget(JSValueConst ref);
 JS_EXTERN bool JS_IsWeakSet(JSValueConst val);
 JS_EXTERN bool JS_IsWeakMap(JSValueConst val);
 JS_EXTERN bool JS_IsDataView(JSValueConst val);

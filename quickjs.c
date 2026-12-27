@@ -66971,18 +66971,9 @@ static void js_weakref_finalizer(JSRuntime *rt, JSValueConst val)
     js_free_rt(rt, wr);
 }
 
-static JSValue js_weakref_constructor(JSContext *ctx, JSValueConst new_target,
-                                      int argc, JSValueConst *argv)
+/* 'obj' is to be the one that refers to 'arg'. It is freed on failure. */
+static JSValue js_weakref_set(JSContext *ctx, JSValue obj, JSValueConst arg)
 {
-    if (JS_IsUndefined(new_target))
-        return JS_ThrowTypeError(ctx, "constructor requires 'new'");
-    JSValueConst arg = argv[0];
-    if (!is_valid_weakref_target(arg))
-        return JS_ThrowTypeError(ctx, "invalid target");
-    // TODO(saghul): short-circuit if the refcount is 1?
-    JSValue obj = js_create_from_ctor(ctx, new_target, JS_CLASS_WEAK_REF);
-    if (JS_IsException(obj))
-        return JS_EXCEPTION;
     JSWeakRefData *wrd = js_malloc(ctx, sizeof(*wrd));
     if (!wrd) {
         JS_FreeValue(ctx, obj);
@@ -67004,6 +66995,21 @@ static JSValue js_weakref_constructor(JSContext *ctx, JSValueConst new_target,
     return obj;
 }
 
+static JSValue js_weakref_constructor(JSContext *ctx, JSValueConst new_target,
+                                      int argc, JSValueConst *argv)
+{
+    if (JS_IsUndefined(new_target))
+        return JS_ThrowTypeError(ctx, "constructor requires 'new'");
+    JSValueConst arg = argv[0];
+    if (!is_valid_weakref_target(arg))
+        return JS_ThrowTypeError(ctx, "invalid target");
+    // TODO(saghul): short-circuit if the refcount is 1?
+    JSValue obj = js_create_from_ctor(ctx, new_target, JS_CLASS_WEAK_REF);
+    if (JS_IsException(obj))
+        return JS_EXCEPTION;
+    return js_weakref_set(ctx, obj, arg);
+}
+
 static JSValue js_weakref_deref(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     JSWeakRefData *wrd = JS_GetOpaque2(ctx, this_val, JS_CLASS_WEAK_REF);
@@ -67022,6 +67028,32 @@ static const JSCFunctionListEntry js_weakref_proto_funcs[] = {
 static const JSClassShortDef js_weakref_class_def[] = {
     { JS_ATOM_WeakRef, js_weakref_finalizer, NULL }, /* JS_CLASS_WEAK_REF */
 };
+
+JSValue JS_NewWeakRef(JSContext *ctx, JSValueConst target)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValue obj;
+
+    if (!is_valid_weakref_target(target))
+        return JS_ThrowTypeError(ctx, "invalid target");
+    if (!JS_IsRegisteredClass(rt, JS_CLASS_WEAK_REF) &&
+        init_class_range(rt, js_weakref_class_def, JS_CLASS_WEAK_REF,
+                         countof(js_weakref_class_def)))
+        return JS_ThrowOutOfMemory(ctx);
+    obj = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_WEAK_REF);
+    if (JS_IsException(obj))
+        return JS_EXCEPTION;
+    return js_weakref_set(ctx, obj, target);
+}
+
+JSValue JS_GetWeakRefTarget(JSValueConst ref)
+{
+    JSWeakRefData *wrd = JS_GetOpaque(ref, JS_CLASS_WEAK_REF);
+
+    if (!wrd || wrd == &js_weakref_sentinel)
+        return JS_UNDEFINED;
+    return js_dup(wrd->target);
+}
 
 typedef struct JSFinRecEntry {
     struct list_head link;
