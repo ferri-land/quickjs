@@ -3461,7 +3461,12 @@ void JS_SetMaxStackSize(JSRuntime *rt, size_t stack_size)
 
 void JS_UpdateStackTop(JSRuntime *rt)
 {
-    rt->stack_top = js_get_stack_pointer();
+    uintptr_t top = js_get_stack_pointer();
+
+    /* a host that enters from the same place every time changes nothing */
+    if (top == rt->stack_top)
+        return;
+    rt->stack_top = top;
     update_stack_limit(rt);
 }
 
