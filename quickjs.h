@@ -1457,6 +1457,9 @@ typedef struct JSDynamicCodeHooks {
                               void *opaque);
 } JSDynamicCodeHooks;
 
+// Whether the 'stack' of an error begins with its name and message, and ends
+// without a newline, as in V8. Off by default.
+JS_EXTERN void JS_SetStackHeader(JSRuntime *rt, bool enabled);
 // Has Date and performance.now() answer in multiples of |ns| nanoseconds, for
 // code that isn't to tell short times apart. Zero is as exact as they are.
 JS_EXTERN void JS_SetClockResolution(JSRuntime *rt, int64_t ns);

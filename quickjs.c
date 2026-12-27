@@ -320,6 +320,7 @@ struct JSRuntime {
     bool in_out_of_memory;
     /* true if inside build_backtrace, to avoid recursing */
     bool in_build_stack_trace;
+    bool has_stack_header; /* see JS_SetStackHeader() */
     /* true if inside JS_FreeRuntime */
     bool in_free;
 
@@ -1118,6 +1119,7 @@ struct JSObject {
     uint8_t is_uncatchable_error : 1; /* if true, error is not catchable */
     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
+    uint8_t has_bare_stack : 1; /* error whose stack has no first line yet */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -6768,6 +6770,7 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->fast_array = 0;
     p->is_constructor = 0;
     p->is_uncatchable_error = 0;
+    p->has_bare_stack = 0;
     p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
     p->is_prototype = 0;
@@ -9062,6 +9065,32 @@ int JS_GetStackFrames(JSContext *ctx, JSStackFrameInfo *frames, int max)
     return n;
 }
 
+static JSValue js_error_toString(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv);
+
+/* what an error says of itself; what goes wrong in a getter of a script's is
+   nobody's business */
+static void dbuf_put_error_header(JSContext *ctx, DynBuf *dbuf, JSValueConst obj)
+{
+    JSValue saved_exception, str;
+    const char *cstr;
+    size_t len;
+
+    if (!JS_IsObject(obj))
+        return;
+    saved_exception = JS_GetException(ctx);
+    str = js_error_toString(ctx, obj, 0, NULL);
+    cstr = JS_IsException(str) ? NULL : JS_ToCStringLen(ctx, &len, str);
+    if (cstr)
+        dbuf_put(dbuf, (const uint8_t *)cstr, len);
+    else
+        dbuf_putstr(dbuf, "<error>");
+    dbuf_putc(dbuf, '\n');
+    JS_FreeCString(ctx, cstr);
+    JS_FreeValue(ctx, str);
+    JS_Throw(ctx, saved_exception);
+}
+
 /* if filename != NULL, an additional level is added with the filename
    and line number information (used for parse error). */
 static void build_backtrace(JSContext *ctx, JSValueConst error_val,
@@ -9127,6 +9156,9 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
             js_new_callsite_data2(ctx, &csd[i++], filename, line_num, col_num);
     } else {
         js_dbuf_init(ctx, &dbuf);
+        /* an error gets it from the getter, by what it says at that time */
+        if (rt->has_stack_header && (has_filter_func || !can_store_error_stack(error_obj)))
+            dbuf_put_error_header(ctx, &dbuf, error_obj);
         if (stack_trace_limit == 0)
             goto done;
         if (filename) {
@@ -9262,6 +9294,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         JS_FreeValue(ctx, prepare);
         JS_Throw(ctx, saved_exception);
     } else {
+        if (rt->has_stack_header && dbuf.size > 0)
+            dbuf.size--; /* the last newline */
         if (dbuf_error(&dbuf))
             stack = JS_NULL;
         else
@@ -9280,6 +9314,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         p = JS_VALUE_GET_OBJ(error_obj);
         JS_FreeValue(ctx, p->u.object_data);
         p->u.object_data = stack;
+        p->has_bare_stack = rt->has_stack_header && !has_prepare && JS_IsString(stack);
     } else if (can_add_backtrace(error_obj)) {
         /* DOMException and the like keep an own "stack" data property */
         JS_DefinePropertyValue(ctx, error_obj, JS_ATOM_stack, stack,
@@ -9317,9 +9352,12 @@ static JSValue JS_MakeError2(JSContext *ctx, JSErrorEnum error_num,
     msg = JS_NewString(ctx, message);
     if (JS_IsException(msg))
         msg = JS_NewString(ctx, "Invalid error message");
-    if (!JS_IsException(msg)) {
+    /* one that says nothing would pass for an error of the script's */
+    if (JS_IsException(msg) ||
         JS_DefinePropertyValue(ctx, obj, JS_ATOM_message, msg,
-                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
     }
     if (add_backtrace)
         build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
@@ -44482,12 +44520,31 @@ static JSValue js_error_toString(JSContext *ctx, JSValueConst this_val,
 static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val)
 {
     JSObject *p;
+    JSValue stack;
 
     if (JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT)
         return JS_ThrowTypeErrorNotAnObject(ctx);
     p = JS_VALUE_GET_OBJ(this_val);
     if (p->class_id != JS_CLASS_ERROR)
         return JS_UNDEFINED;
+    if (p->has_bare_stack) {
+        p->has_bare_stack = 0; /* what is called here may ask again */
+        stack = js_error_toString(ctx, this_val, 0, NULL);
+        if (JS_IsException(stack)) {
+            if (JS_IsUncatchableError(ctx->rt->current_exception))
+                return JS_EXCEPTION;
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            stack = js_new_string8(ctx, "<error>");
+        }
+        if (!JS_IsEmptyString(p->u.object_data)) {
+            stack = JS_ConcatString3(ctx, "", stack, "\n");
+            stack = JS_ConcatString(ctx, stack, js_dup(p->u.object_data));
+        }
+        if (JS_IsException(stack))
+            return JS_EXCEPTION;
+        JS_FreeValue(ctx, p->u.object_data);
+        p->u.object_data = stack;
+    }
     return js_dup(p->u.object_data);
 }
 
@@ -50825,6 +50882,11 @@ static int64_t js_realtime_ns(JSRuntime *rt)
 static int64_t js_monotonic_ns(JSRuntime *rt)
 {
     return js_coarse_ns(rt, js_monotonic_ns0(rt));
+}
+
+void JS_SetStackHeader(JSRuntime *rt, bool enabled)
+{
+    rt->has_stack_header = enabled;
 }
 
 void JS_SetClockResolution(JSRuntime *rt, int64_t ns)
