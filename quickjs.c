@@ -345,6 +345,7 @@ struct JSRuntime {
     JSHostPromiseRejectionTracker *host_promise_rejection_tracker;
     void *host_promise_rejection_tracker_opaque;
 
+    JSLazyPropertyFunc *lazy_property_func;
     JSDynamicCodeHooks dynamic_code_hooks;
     void *dynamic_code_hooks_opaque;
 
@@ -497,6 +498,7 @@ typedef enum {
     JS_AUTOINIT_ID_MODULE_NS,
     JS_AUTOINIT_ID_PROP,
     JS_AUTOINIT_ID_BYTECODE,
+    JS_AUTOINIT_ID_HOST, /* see JS_DefineLazyProperty() */
 } JSAutoInitIDEnum;
 
 enum {
@@ -1057,7 +1059,7 @@ typedef struct JSProperty {
             /* in order to use only 2 pointers, we compress the realm
                and the init function pointer */
             uintptr_t realm_and_id; /* realm and init_id (JS_AUTOINIT_ID_x)
-                                       in the 2 low bits */
+                                       in the 3 low bits */
             void *opaque;
         } init;
     } u;
@@ -1424,6 +1426,9 @@ static JSProperty *add_property(JSContext *ctx,
 static void free_property(JSRuntime *rt, JSProperty *pr, int prop_flags);
 static int JS_ToBigInt64Free(JSContext *ctx, int64_t *pres, JSValue val);
 static JSValue JS_ThrowStackOverflow(JSContext *ctx);
+static int JS_DefineAutoInitProperty(JSContext *ctx, JSValueConst this_obj,
+                                     JSAtom prop, JSAutoInitIDEnum id,
+                                     void *opaque, int flags);
 static JSValue JS_ThrowTypeErrorRevokedProxy(JSContext *ctx);
 static JSValue js_proxy_getPrototypeOf(JSContext *ctx, JSValueConst obj);
 static int js_proxy_setPrototypeOf(JSContext *ctx, JSValueConst obj,
@@ -7339,12 +7344,12 @@ JSValue JS_NewCFunctionData(JSContext *ctx, JSCFunctionData *func,
 
 static JSContext *js_autoinit_get_realm(JSProperty *pr)
 {
-    return (JSContext *)(pr->u.init.realm_and_id & ~3);
+    return (JSContext *)(pr->u.init.realm_and_id & ~(uintptr_t)7);
 }
 
 static JSAutoInitIDEnum js_autoinit_get_id(JSProperty *pr)
 {
-    return pr->u.init.realm_and_id & 3;
+    return pr->u.init.realm_and_id & 7;
 }
 
 static void js_autoinit_free(JSRuntime *rt, JSProperty *pr)
@@ -9850,6 +9855,82 @@ static JSAutoInitFunc *const js_autoinit_func_table[] = {
     js_bytecode_autoinit, /* JS_AUTOINIT_ID_BYTECODE */
 };
 
+static bool js_is_lazy_property(JSProperty *pr, JSShapeProperty *prs)
+{
+    return (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT &&
+        js_autoinit_get_id(pr) == JS_AUTOINIT_ID_HOST;
+}
+
+/* have a property that the host put off be undefined, with nothing run */
+static int js_drop_lazy_property(JSContext *ctx, JSObject *p,
+                                 JSProperty *pr, JSShapeProperty *prs)
+{
+    if (js_shape_prepare_update(ctx, p, &prs))
+        return -1;
+    js_autoinit_free(ctx->rt, pr);
+    pr->u.value = JS_UNDEFINED;
+    prs->flags &= ~JS_PROP_TMASK;
+    return 0;
+}
+
+/* The host's function may do anything to the object, so the property has to be
+   looked for again after this. */
+static int js_init_lazy_property(JSContext *ctx, JSObject *p, JSAtom prop,
+                                 JSProperty *pr)
+{
+    JSContext *realm = JS_DupContext(js_autoinit_get_realm(pr));
+    int ret, magic = (intptr_t)pr->u.init.opaque;
+    JSShapeProperty *prs;
+
+    ret = ctx->rt->lazy_property_func(realm, JS_MKPTR(JS_TAG_OBJECT, p), prop,
+                                      magic);
+    JS_FreeContext(realm);
+    if (ret < 0)
+        return -1;
+    prs = find_own_property(&pr, p, prop);
+    if (prs && js_is_lazy_property(pr, prs))
+        return js_drop_lazy_property(ctx, p, pr, prs);
+    return 0;
+}
+
+void JS_SetLazyPropertyFunc(JSRuntime *rt, JSLazyPropertyFunc *func)
+{
+    rt->lazy_property_func = func;
+}
+
+int JS_DefineLazyProperty(JSContext *ctx, JSValueConst obj, JSAtom prop,
+                          int magic, int flags)
+{
+    JSObject *p = object_or_null(obj);
+    JSProperty *pr;
+    int ret;
+
+    if (!p || !ctx->rt->lazy_property_func) {
+        JS_ThrowTypeError(ctx, "no object, or no function for lazy properties");
+        return -1;
+    }
+    if (find_own_property(&pr, p, prop)) {
+        ret = JS_DeleteProperty(ctx, obj, prop, JS_PROP_THROW);
+        if (ret <= 0)
+            return ret;
+    }
+    return JS_DefineAutoInitProperty(ctx, obj, prop, JS_AUTOINIT_ID_HOST,
+                                     (void *)(intptr_t)magic, flags);
+}
+
+bool JS_IsLazyProperty(JSContext *ctx, JSValueConst obj, JSAtom prop, int magic)
+{
+    JSObject *p = object_or_null(obj);
+    JSShapeProperty *prs;
+    JSProperty *pr;
+
+    if (!p)
+        return false;
+    prs = find_own_property(&pr, p, prop);
+    return prs && js_is_lazy_property(pr, prs) &&
+        (intptr_t)pr->u.init.opaque == magic;
+}
+
 /* warning: 'prs' is reallocated after it */
 static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
                                JSProperty *pr, JSShapeProperty *prs)
@@ -9858,6 +9939,8 @@ static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
     JSContext *realm;
     JSAutoInitFunc *func;
 
+    if (js_autoinit_get_id(pr) == JS_AUTOINIT_ID_HOST)
+        return js_init_lazy_property(ctx, p, prop, pr);
     if (js_shape_prepare_update(ctx, p, &prs))
         return -1;
 
@@ -11378,6 +11461,12 @@ retry:
             set_value(ctx, pr->u.var_ref->pvalue, val);
             return true;
         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
+            if (js_is_lazy_property(pr, prs)) {
+                /* it is written over: there is no need to have it first */
+                if (js_drop_lazy_property(ctx, p, pr, prs))
+                    goto fail;
+                goto retry;
+            }
             /* Instantiate property and retry (potentially useless) */
             if (JS_AutoInitProperty(ctx, p, prop, pr, prs))
                 goto fail;
@@ -12031,6 +12120,12 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
         }
 
         if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
+            if (js_is_lazy_property(pr, prs) &&
+                (flags & (JS_PROP_HAS_VALUE | JS_PROP_HAS_GET | JS_PROP_HAS_SET))) {
+                if (js_drop_lazy_property(ctx, p, pr, prs))
+                    return -1;
+                goto redo_prop_update;
+            }
             /* Instantiate property and retry */
             if (JS_AutoInitProperty(ctx, p, prop, pr, prs))
                 return -1;
@@ -12281,8 +12376,8 @@ static int JS_DefineAutoInitProperty(JSContext *ctx, JSValueConst this_obj,
     if (unlikely(!pr))
         return -1;
     pr->u.init.realm_and_id = (uintptr_t)JS_DupContext(ctx);
-    assert((pr->u.init.realm_and_id & 3) == 0);
-    assert(id <= 3);
+    assert((pr->u.init.realm_and_id & 7) == 0);
+    assert(id <= 7);
     pr->u.init.realm_and_id |= id;
     pr->u.init.opaque = opaque;
     return true;

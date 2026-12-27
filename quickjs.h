@@ -1046,6 +1046,20 @@ JS_EXTERN JSValue JS_NewObjectFrom(JSContext *ctx, int count,
                                    const JSAtom *props,
                                    const JSValue *values);
 // takes ownership of the values
+// Makes a property that was put off until somebody asks for it: 'func' is to
+// define it on 'obj', may define or delete others with it, and returns -1 on
+// exception. A property that is still put off then becomes undefined.
+typedef int JSLazyPropertyFunc(JSContext *ctx, JSValueConst obj, JSAtom prop,
+                               int magic);
+JS_EXTERN void JS_SetLazyPropertyFunc(JSRuntime *rt, JSLazyPropertyFunc *func);
+// Script sees a data property with these JS_PROP_C_W_E flags. Writing to it, or
+// defining it anew, does not call the function. Replaces a property that is there.
+JS_EXTERN int JS_DefineLazyProperty(JSContext *ctx, JSValueConst obj,
+                                    JSAtom prop, int magic, int flags);
+// whether it still is one, with this 'magic'
+JS_EXTERN bool JS_IsLazyProperty(JSContext *ctx, JSValueConst obj, JSAtom prop,
+                                 int magic);
+
 // The names and flags of an object's properties, in order. Objects that were
 // built the same way share one. It never changes while a reference is held.
 typedef struct JSShape JSLayout;
