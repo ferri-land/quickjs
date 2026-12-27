@@ -55139,7 +55139,7 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
         if (JS_IsException(adder))
             goto fail;
         if (!JS_IsFunction(ctx, adder)) {
-            JS_ThrowTypeError(ctx, "%s is not a function", is_set ? "set" : "add");
+            JS_ThrowTypeError(ctx, "%s is not a function", is_set ? "add" : "set");
             goto fail;
         }
 
@@ -55935,6 +55935,78 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
             return js_create_array(ctx, 2, args);
         }
     }
+}
+
+static JSMapState *js_get_collection(JSValueConst obj)
+{
+    JSClassID class_id = JS_GetClassID(obj);
+
+    if (class_id != JS_CLASS_MAP && class_id != JS_CLASS_SET)
+        return NULL;
+    return JS_GetOpaque(obj, class_id);
+}
+
+JSValue JS_NewCollection(JSContext *ctx, bool is_set)
+{
+    return js_map_constructor(ctx, JS_UNDEFINED, 0, NULL,
+                              is_set ? MAGIC_SET : 0);
+}
+
+int64_t JS_GetCollectionSize(JSValueConst obj)
+{
+    JSMapState *s = js_get_collection(obj);
+
+    return s ? (int64_t)s->record_count : -1;
+}
+
+uint32_t JS_GetCollectionEntries(JSContext *ctx, JSValueConst obj,
+                                 uint32_t max, JSValue *entries)
+{
+    JSMapState *s = js_get_collection(obj);
+    bool is_set = JS_GetClassID(obj) == JS_CLASS_SET;
+    struct list_head *el;
+    uint32_t n = 0;
+
+    if (!s)
+        return 0;
+    list_for_each(el, &s->records) {
+        JSMapRecord *mr = list_entry(el, JSMapRecord, link);
+        if (mr->empty)
+            continue;
+        if (n == max)
+            break;
+        *entries++ = js_dup(mr->key);
+        if (!is_set)
+            *entries++ = js_dup(mr->value);
+        n++;
+    }
+    return n;
+}
+
+bool JS_FindInCollection(JSContext *ctx, JSValueConst obj, JSValueConst key,
+                         JSValue *pvalue)
+{
+    JSMapState *s = js_get_collection(obj);
+    JSMapRecord *mr;
+
+    mr = s ? map_find_record(ctx, s, map_normalize_key_const(ctx, key)) : NULL;
+    if (pvalue)
+        *pvalue = mr ? js_dup(mr->value) : JS_UNDEFINED;
+    return mr != NULL;
+}
+
+int JS_AddToCollection(JSContext *ctx, JSValueConst obj, JSValueConst key,
+                       JSValueConst value)
+{
+    JSValueConst args[2] = { key, value };
+    JSValue ret;
+
+    ret = js_map_set(ctx, obj, 2, args,
+                     JS_GetClassID(obj) == JS_CLASS_SET ? MAGIC_SET : 0);
+    if (JS_IsException(ret))
+        return -1;
+    JS_FreeValue(ctx, ret);
+    return 0;
 }
 
 static JSValue js_map_read(BCReaderState *s, int magic)

@@ -3279,6 +3279,44 @@ static void regexp_class_strings_bytecode(void)
     }
 }
 
+static void collections(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue map, set, value, entries[4];
+
+    value = eval(ctx, "Map.prototype.set = Set.prototype.add = null;");
+    JS_FreeValue(ctx, value);
+    map = JS_NewCollection(ctx, false);
+    set = JS_NewCollection(ctx, true);
+    assert(JS_IsMap(map) && JS_IsSet(set));
+    assert(JS_GetCollectionSize(JS_UNDEFINED) == -1);
+    assert(JS_AddToCollection(ctx, map, JS_NewFloat64(ctx, -0.0), JS_NewInt32(ctx, 7)) == 0);
+    assert(JS_AddToCollection(ctx, map, JS_NewInt32(ctx, 1), JS_NewInt32(ctx, 8)) == 0);
+    assert(JS_AddToCollection(ctx, map, JS_NewInt32(ctx, 1), JS_NewInt32(ctx, 9)) == 0);
+    assert(JS_AddToCollection(ctx, set, JS_NULL, JS_UNDEFINED) == 0);
+    assert(JS_GetCollectionSize(map) == 2);
+    assert(JS_GetCollectionSize(set) == 1);
+    assert(JS_GetCollectionEntries(ctx, map, 1, entries) == 1);
+    assert(JS_VALUE_GET_INT(entries[1]) == 7);
+    assert(JS_GetCollectionEntries(ctx, map, 2, entries) == 2);
+    assert(JS_VALUE_GET_INT(entries[2]) == 1);
+    assert(JS_VALUE_GET_INT(entries[3]) == 9);
+    assert(JS_GetCollectionEntries(ctx, set, 4, entries) == 1);
+    assert(JS_IsNull(entries[0]));
+    assert(JS_FindInCollection(ctx, map, JS_NewInt32(ctx, 0), &value));
+    assert(JS_VALUE_GET_INT(value) == 7);
+    assert(!JS_FindInCollection(ctx, map, JS_NULL, &value));
+    assert(JS_IsUndefined(value));
+    assert(JS_FindInCollection(ctx, set, JS_NULL, NULL));
+    assert(JS_AddToCollection(ctx, JS_UNDEFINED, JS_NULL, JS_NULL) == -1);
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, set);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -3338,5 +3376,6 @@ int main(void)
     new_context_creates_no_atoms();
     read_obj_rom_data();
     embedder_clocks();
+    collections();
     return 0;
 }

@@ -1365,6 +1365,20 @@ JS_EXTERN bool JS_IsPromise(JSValueConst val);
 JS_EXTERN void JS_PromiseMarkAsHandled(JSContext *ctx, JSValueConst promise);
 JS_EXTERN JSValue JS_NewSettledPromise(JSContext *ctx, bool is_reject, JSValueConst value);
 
+// A Map or a Set as it is, whatever a script made of its methods.
+JS_EXTERN JSValue JS_NewCollection(JSContext *ctx, bool is_set);
+// -1 if 'obj' is neither.
+JS_EXTERN int64_t JS_GetCollectionSize(JSValueConst obj);
+// Writes the first 'max' entries, a key and a value for each of a Map and one
+// value for each of a Set, all for the caller to free. Returns their number.
+JS_EXTERN uint32_t JS_GetCollectionEntries(JSContext *ctx, JSValueConst obj,
+                                           uint32_t max, JSValue *entries);
+// 'pvalue' may be NULL. A Set has no values.
+JS_EXTERN bool JS_FindInCollection(JSContext *ctx, JSValueConst obj,
+                                   JSValueConst key, JSValue *pvalue);
+JS_EXTERN int JS_AddToCollection(JSContext *ctx, JSValueConst obj,
+                                 JSValueConst key, JSValueConst value);
+
 // a symbol that is visible to JavaScript code
 JS_EXTERN JSValue JS_NewSymbol(JSContext *ctx, const char *description, bool is_global);
 // a symbol that is only visible to C code
