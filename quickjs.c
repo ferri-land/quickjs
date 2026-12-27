@@ -546,6 +546,7 @@ struct JSContext {
     JSShape *arguments_shape;  /* shape for arguments objects */
     JSShape *mapped_arguments_shape;  /* shape for mapped arguments objects */
     JSShape *regexp_shape;  /* shape for regexp objects */
+    uint8_t regexp_slots[10]; /* see js_is_untouched_regexp() */
     JSShape *regexp_result_shape;  /* shape for regexp result objects */
 
     JSValue *class_proto;
@@ -51972,6 +51973,82 @@ static JSValue js_regexp_get_flag(JSContext *ctx, JSValueConst this_val, int mas
     return js_bool(flags & mask);
 }
 
+static JSValue js_regexp_get_flags(JSContext *ctx, JSValueConst this_val);
+static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv);
+
+/* Whether 'rx' is a regexp as they are made, and nothing on the way to its
+   exec() and its flags is a script's own. What it does is then what its bytecode
+   says, and nobody can tell whether the properties were read. */
+static bool js_is_untouched_regexp(JSContext *ctx, JSValueConst rx)
+{
+    static const struct {
+        uint16_t atom;
+        uint16_t mask; /* of the flag */
+    } known[] = {
+        { JS_ATOM_exec, 0 },
+        { JS_ATOM_flags, 0 },
+        { JS_ATOM_global, LRE_FLAG_GLOBAL },
+        { JS_ATOM_ignoreCase, LRE_FLAG_IGNORECASE },
+        { JS_ATOM_multiline, LRE_FLAG_MULTILINE },
+        { JS_ATOM_dotAll, LRE_FLAG_DOTALL },
+        { JS_ATOM_unicode, LRE_FLAG_UNICODE },
+        { JS_ATOM_unicodeSets, LRE_FLAG_UNICODE_SETS },
+        { JS_ATOM_sticky, LRE_FLAG_STICKY },
+        { JS_ATOM_hasIndices, LRE_FLAG_INDICES },
+    };
+    JSShapeProperty *props;
+    JSProperty *pr;
+    JSObject *p, *f;
+    JSShape *sh;
+    int i, idx;
+
+    static_assert(countof(known) == countof(ctx->regexp_slots), "one for each");
+    if (JS_VALUE_GET_TAG(rx) != JS_TAG_OBJECT)
+        return false;
+    p = JS_VALUE_GET_OBJ(rx);
+    if (p->class_id != JS_CLASS_REGEXP || p->shape != ctx->regexp_shape ||
+        JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT)
+        return false;
+    p = p->shape->proto;
+    sh = p->shape;
+    props = get_shape_prop(sh);
+    for(i = 0; i < countof(known); i++) {
+        idx = ctx->regexp_slots[i]; /* where it was the last time */
+        if (unlikely(idx >= sh->prop_count || props[idx].atom != known[i].atom)) {
+            if (!find_own_property(&pr, p, known[i].atom))
+                return false;
+            idx = pr - p->prop;
+            ctx->regexp_slots[i] = min_int(idx, UINT8_MAX);
+        }
+        pr = &p->prop[idx];
+        switch (props[idx].flags & JS_PROP_TMASK) {
+        case JS_PROP_AUTOINIT:
+            break; /* never looked at */
+        case JS_PROP_NORMAL:
+            if (known[i].atom != JS_ATOM_exec ||
+                !JS_IsCFunction(ctx, pr->u.value, js_regexp_exec, 0))
+                return false;
+            break;
+        case JS_PROP_GETSET:
+            f = pr->u.getset.getter;
+            if (!f || f->class_id != JS_CLASS_C_FUNCTION)
+                return false;
+            if (known[i].mask) {
+                if (f->u.cfunc.c_function.getter_magic != js_regexp_get_flag ||
+                    f->u.cfunc.magic != known[i].mask)
+                    return false;
+            } else if (f->u.cfunc.c_function.getter != js_regexp_get_flags) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
 static JSValue js_regexp_get_flags(JSContext *ctx, JSValueConst this_val)
 {
     char str[8], *p = str;
@@ -51980,7 +52057,7 @@ static JSValue js_regexp_get_flags(JSContext *ctx, JSValueConst this_val)
     if (JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT)
         return JS_ThrowTypeErrorNotAnObject(ctx);
 
-    res = JS_ToBoolFree(ctx, JS_GetPropertyStr(ctx, this_val, "hasIndices"));
+    res = JS_ToBoolFree(ctx, JS_GetProperty(ctx, this_val, JS_ATOM_hasIndices));
     if (res < 0)
         goto exception;
     if (res)
@@ -51990,17 +52067,17 @@ static JSValue js_regexp_get_flags(JSContext *ctx, JSValueConst this_val)
         goto exception;
     if (res)
         *p++ = 'g';
-    res = JS_ToBoolFree(ctx, JS_GetPropertyStr(ctx, this_val, "ignoreCase"));
+    res = JS_ToBoolFree(ctx, JS_GetProperty(ctx, this_val, JS_ATOM_ignoreCase));
     if (res < 0)
         goto exception;
     if (res)
         *p++ = 'i';
-    res = JS_ToBoolFree(ctx, JS_GetPropertyStr(ctx, this_val, "multiline"));
+    res = JS_ToBoolFree(ctx, JS_GetProperty(ctx, this_val, JS_ATOM_multiline));
     if (res < 0)
         goto exception;
     if (res)
         *p++ = 'm';
-    res = JS_ToBoolFree(ctx, JS_GetPropertyStr(ctx, this_val, "dotAll"));
+    res = JS_ToBoolFree(ctx, JS_GetProperty(ctx, this_val, JS_ATOM_dotAll));
     if (res < 0)
         goto exception;
     if (res)
@@ -52010,12 +52087,12 @@ static JSValue js_regexp_get_flags(JSContext *ctx, JSValueConst this_val)
         goto exception;
     if (res)
         *p++ = 'u';
-    res = JS_ToBoolFree(ctx, JS_GetPropertyStr(ctx, this_val, "unicodeSets"));
+    res = JS_ToBoolFree(ctx, JS_GetProperty(ctx, this_val, JS_ATOM_unicodeSets));
     if (res < 0)
         goto exception;
     if (res)
         *p++ = 'v';
-    res = JS_ToBoolFree(ctx, JS_GetPropertyStr(ctx, this_val, "sticky"));
+    res = JS_ToBoolFree(ctx, JS_GetProperty(ctx, this_val, JS_ATOM_sticky));
     if (res < 0)
         goto exception;
     if (res)
@@ -52383,123 +52460,299 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     return js_regexp_exec_internal(ctx, this_val, argv[0], REGEXP_EXEC_MATCH);
 }
 
-/* delete portions of a string that match a given regex */
-/* Puts 'with' as it is in the place of what matches. */
-static JSValue js_regexp_replace_text(JSContext *ctx, JSValueConst this_val,
-                                      JSValueConst arg, JSString *with)
-{
-    JSRegExp *re = js_get_regexp(ctx, this_val, true);
+/* The matches of an untouched regexp in a string, one after the other. */
+typedef struct JSRegExpScan {
+    JSContext *ctx;
+    JSValue bytecode; /* a script that is called may compile() another */
     JSString *str;
-    JSValue str_val, val;
-    uint8_t *re_bytecode;
-    int ret;
-    uint8_t **capture, *str_buf, *few_captures[16];
-    int alloc_count, shift, re_flags;
-    int next_src_pos, start, end;
-    int64_t last_index;
-    StringBuffer b_s, *b = &b_s;
+    uint8_t **capture;
+    uint8_t *few_captures[16];
+    int capture_count;
+    int flags;
+    int start, end; /* of the last match */
+} JSRegExpScan;
 
-    if (!re)
-        return JS_EXCEPTION;
+static int js_scan_init(JSContext *ctx, JSRegExpScan *m, JSValueConst rx,
+                        JSString *str)
+{
+    JSRegExp *re = &JS_VALUE_GET_OBJ(rx)->u.regexp;
+    uint8_t *bc = str8(re->bytecode);
+    int count;
 
-    string_buffer_init(ctx, b, 0);
-
-    capture = NULL;
-    str_val = JS_ToString(ctx, arg);
-    if (JS_IsException(str_val))
-        goto fail;
-    str = JS_VALUE_GET_STRING(str_val);
-    val = JS_GetProperty(ctx, this_val, JS_ATOM_lastIndex);
-    if (JS_IsException(val) || JS_ToLengthFree(ctx, &last_index, val))
-        goto fail;
-    re_bytecode = str8(re->bytecode);
-    re_flags = lre_get_flags(re_bytecode);
-    if ((re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) == 0) {
-        last_index = 0;
-    }
+    m->ctx = ctx;
+    m->str = str;
+    m->flags = lre_get_flags(bc);
+    m->capture_count = lre_get_capture_count(bc);
+    m->capture = m->few_captures;
+    m->bytecode = JS_UNDEFINED;
     // capture[] also holds the registers
-    alloc_count = lre_get_alloc_count(re_bytecode);
-    if (alloc_count > 0 && alloc_count <= countof(few_captures)) {
-        capture = few_captures;
-    } else if (alloc_count > 0) {
-        capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
-        if (!capture)
-            goto fail;
+    count = lre_get_alloc_count(bc);
+    if (count > countof(m->few_captures)) {
+        m->capture = js_malloc(ctx, sizeof(m->capture[0]) * count);
+        if (!m->capture)
+            return -1;
     }
-    shift = str->is_wide_char;
-    str_buf = str8(str);
-    next_src_pos = 0;
-    for (;;) {
-        if (last_index > str->len)
-            break;
+    m->bytecode = js_dup(JS_MKPTR(JS_TAG_STRING, re->bytecode));
+    return 0;
+}
 
-        ret = lre_exec(capture, re_bytecode,
-                       str_buf, last_index, str->len, shift, ctx);
-        if (ret != 1) {
-            if (ret >= 0) {
-                if (ret == 2 || (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY))) {
-                    if (JS_SetProperty(ctx, this_val, JS_ATOM_lastIndex,
-                                       js_int32(0)) < 0)
-                        goto fail;
-                }
-            } else {
-                switch(ret) {
-                case LRE_RET_TIMEOUT:
-                    JS_ThrowInterrupted(ctx);
-                    break;
-                case LRE_RET_MEMORY_ERROR:
-                    JS_ThrowInternalError(ctx, "out of memory in regexp execution");
-                    break;
-                case LRE_RET_BYTECODE_ERROR:
-                    JS_ThrowInternalError(ctx, "corrupted bytecode in regexp execution");
-                    break;
-                default:
-                    abort();
-                }
-                goto fail;
-            }
-            break;
-        }
-        start = (capture[0] - str_buf) >> shift;
-        end = (capture[1] - str_buf) >> shift;
-        last_index = end;
-        if (next_src_pos < start) {
-            if (string_buffer_concat(b, str, next_src_pos, start))
-                goto fail;
-        }
-        if (string_buffer_concat(b, with, 0, with->len))
-            goto fail;
-        next_src_pos = end;
-        if (!(re_flags & LRE_FLAG_GLOBAL)) {
-            if (JS_SetProperty(ctx, this_val, JS_ATOM_lastIndex,
-                               js_int32(end)) < 0)
-                goto fail;
-            break;
-        }
-        if (end == start) {
-            if (!(re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) || (unsigned)end >= str->len || !str->is_wide_char) {
-                end++;
-            } else {
-                string_getc(str, &end);
-            }
-        }
-        last_index = end;
+static void js_scan_free(JSRegExpScan *m)
+{
+    if (m->capture != m->few_captures)
+        js_free(m->ctx, m->capture);
+    JS_FreeValue(m->ctx, m->bytecode);
+}
+
+/* Look for a match from 'index' on. Returns 1, 0 if there is none, or -1 with
+   an exception. */
+static int js_scan_next(JSRegExpScan *m, int index)
+{
+    JSString *str = m->str;
+    int ret, shift = str->is_wide_char;
+
+    if (index > str->len)
+        return 0;
+    ret = lre_exec(m->capture, str8(JS_VALUE_GET_STRING(m->bytecode)),
+                   str8(str), index, str->len, shift, m->ctx);
+    switch(ret) {
+    case 1:
+        m->start = (m->capture[0] - str8(str)) >> shift;
+        m->end = (m->capture[1] - str8(str)) >> shift;
+        return 1;
+    case 0:
+    case 2:
+        return 0;
+    case LRE_RET_TIMEOUT:
+        JS_ThrowInterrupted(m->ctx);
+        break;
+    case LRE_RET_MEMORY_ERROR:
+        JS_ThrowOutOfMemory(m->ctx);
+        break;
+    case LRE_RET_BYTECODE_ERROR:
+        JS_ThrowInternalError(m->ctx, "corrupted bytecode in regexp execution");
+        break;
+    default:
+        abort();
     }
-    if (string_buffer_concat(b, str, next_src_pos, str->len))
-        goto fail;
-    JS_FreeValue(ctx, str_val);
-    if (capture != few_captures)
-        js_free(ctx, capture);
+    return -1;
+}
+
+static bool js_scan_is_unicode(JSRegExpScan *m)
+{
+    return (m->flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
+}
+
+/* where to look for the match after the last one */
+static int js_scan_after(JSRegExpScan *m)
+{
+    if (m->end != m->start)
+        return m->end;
+    return string_advance_index(m->str, m->end, js_scan_is_unicode(m));
+}
+
+/* the text of a group, or undefined if it has no part in the match */
+static JSValue js_scan_group(JSRegExpScan *m, int i)
+{
+    uint8_t **match = &m->capture[2 * i];
+    int shift = m->str->is_wide_char;
+
+    if (!match[0] || !match[1])
+        return JS_UNDEFINED;
+    return js_sub_string(m->ctx, m->str, (match[0] - str8(m->str)) >> shift,
+                         (match[1] - str8(m->str)) >> shift);
+}
+
+static void js_set_last_index(JSValueConst rx, int index)
+{
+    JS_VALUE_GET_OBJ(rx)->prop[0].u.value = js_int32(index);
+}
+
+/* What 'func' answers for the match. */
+static JSValue js_scan_call(JSRegExpScan *m, JSValueConst func, JSValueConst str)
+{
+    JSContext *ctx = m->ctx;
+    JSValue few_args[8], *args = few_args, ret = JS_EXCEPTION;
+    int i, n = 0;
+
+    if (m->capture_count + 2 > countof(few_args)) {
+        args = js_malloc(ctx, sizeof(args[0]) * (m->capture_count + 2));
+        if (!args)
+            return JS_EXCEPTION;
+    }
+    for(i = 0; i < m->capture_count; i++) {
+        args[n] = js_scan_group(m, i);
+        if (JS_IsException(args[n]))
+            goto done;
+        n++;
+    }
+    args[n] = js_int32(m->start);
+    args[n + 1] = unsafe_unconst(str);
+    ret = JS_ToStringFree(ctx, JS_Call(ctx, func, JS_UNDEFINED, n + 2, vc(args)));
+ done:
+    while (n > 0)
+        JS_FreeValue(ctx, args[--n]);
+    if (args != few_args)
+        js_free(ctx, args);
+    return ret;
+}
+
+/* replace() of an untouched regexp, with 'with' as it is or with what 'func'
+   answers. */
+static JSValue js_regexp_replace_plain(JSContext *ctx, JSValueConst rx,
+                                       JSValueConst str_val, JSString *with,
+                                       JSValueConst func)
+{
+    JSString *str = JS_VALUE_GET_STRING(str_val);
+    StringBuffer b_s, *b = &b_s;
+    JSRegExpScan m_s, *m = &m_s;
+    JSValue val;
+    int ret, index = 0, done = 0;
+    bool is_global, has_match = false;
+
+    if (js_scan_init(ctx, m, rx, str))
+        return JS_EXCEPTION;
+    string_buffer_init(ctx, b, 0);
+    is_global = (m->flags & LRE_FLAG_GLOBAL) != 0;
+    if (!is_global && (m->flags & LRE_FLAG_STICKY))
+        index = max_int(JS_VALUE_GET_INT(JS_VALUE_GET_OBJ(rx)->prop[0].u.value), 0);
+    if (is_global)
+        js_set_last_index(rx, 0);
+    for(;;) {
+        ret = js_scan_next(m, index);
+        if (ret < 0)
+            goto fail;
+        if (!is_global && (m->flags & LRE_FLAG_STICKY))
+            js_set_last_index(rx, ret ? m->end : 0);
+        if (!ret)
+            break;
+        has_match = true;
+        if (string_buffer_concat(b, str, done, m->start))
+            goto fail;
+        if (with) {
+            ret = string_buffer_concat(b, with, 0, with->len);
+        } else {
+            val = js_scan_call(m, func, str_val);
+            if (JS_IsException(val))
+                goto fail;
+            ret = string_buffer_concat_value_free(b, val);
+        }
+        if (ret)
+            goto fail;
+        done = m->end;
+        if (!is_global)
+            break;
+        index = js_scan_after(m);
+    }
+    js_scan_free(m);
+    if (!has_match) {
+        string_buffer_free(b);
+        return js_dup(str_val);
+    }
+    if (string_buffer_concat(b, str, done, str->len)) {
+        string_buffer_free(b);
+        return JS_EXCEPTION;
+    }
     return string_buffer_end(b);
-fail:
-    JS_FreeValue(ctx, str_val);
-    if (capture != few_captures)
-        js_free(ctx, capture);
+ fail:
+    js_scan_free(m);
     string_buffer_free(b);
     return JS_EXCEPTION;
 }
 
-/* 'method' is freed */
+/* match() of an untouched regexp with the flag 'g' */
+static JSValue js_regexp_match_plain(JSContext *ctx, JSValueConst rx,
+                                     JSValueConst str_val)
+{
+    JSRegExpScan m_s, *m = &m_s;
+    JSValue arr = JS_NULL, val;
+    int ret, index = 0, n = 0;
+
+    if (js_scan_init(ctx, m, rx, JS_VALUE_GET_STRING(str_val)))
+        return JS_EXCEPTION;
+    js_set_last_index(rx, 0);
+    while ((ret = js_scan_next(m, index)) > 0) {
+        if (n == 0) {
+            arr = JS_NewArray(ctx);
+            if (JS_IsException(arr))
+                goto done;
+        }
+        val = js_sub_string(ctx, m->str, m->start, m->end);
+        if (JS_IsException(val) ||
+            JS_CreateDataPropertyUint32(ctx, arr, n++, val, JS_PROP_THROW) < 0) {
+            ret = -1;
+            break;
+        }
+        index = js_scan_after(m);
+    }
+    if (ret < 0) {
+        JS_FreeValue(ctx, arr);
+        arr = JS_EXCEPTION;
+    }
+ done:
+    js_scan_free(m);
+    return arr;
+}
+
+/* split() by an untouched regexp without the flag 'y'. The one that split()
+   makes of it has that flag, and is tried at one index after the other: that is
+   to look for the next match. */
+static JSValue js_regexp_split_plain(JSContext *ctx, JSValueConst rx,
+                                     JSValueConst str_val, uint32_t lim)
+{
+    JSString *str = JS_VALUE_GET_STRING(str_val);
+    JSRegExpScan m_s, *m = &m_s;
+    JSValue arr, val;
+    uint32_t n = 0;
+    int ret, i, index = 0, done = 0;
+
+    if (js_scan_init(ctx, m, rx, str))
+        return JS_EXCEPTION;
+    arr = JS_NewArray(ctx);
+    if (JS_IsException(arr) || lim == 0)
+        goto done;
+    if (str->len == 0) {
+        ret = js_scan_next(m, 0);
+        if (ret < 0)
+            goto fail;
+        if (ret)
+            goto done;
+    }
+    while (index < str->len) {
+        ret = js_scan_next(m, index);
+        if (ret < 0)
+            goto fail;
+        if (!ret || m->start >= str->len)
+            break;
+        if (m->end == done) {
+            index = string_advance_index(str, m->end, js_scan_is_unicode(m));
+            continue;
+        }
+        val = js_sub_string(ctx, str, done, m->start);
+        for(i = 1;; i++) {
+            if (JS_IsException(val) ||
+                JS_CreateDataPropertyUint32(ctx, arr, n++, val, JS_PROP_THROW) < 0)
+                goto fail;
+            if (n == lim)
+                goto done;
+            if (i >= m->capture_count)
+                break;
+            val = js_scan_group(m, i);
+        }
+        index = done = m->end;
+    }
+    val = js_sub_string(ctx, str, done, str->len);
+    if (JS_IsException(val) ||
+        JS_CreateDataPropertyUint32(ctx, arr, n, val, JS_PROP_THROW) < 0)
+        goto fail;
+ done:
+    js_scan_free(m);
+    return arr;
+ fail:
+    js_scan_free(m);
+    JS_FreeValue(ctx, arr);
+    return JS_EXCEPTION;
+}
+
 static JSValue js_regexp_exec_by(JSContext *ctx, JSValue method, JSValueConst r,
                                  JSValueConst s)
 {
@@ -52580,6 +52833,16 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(S))
         goto exception;
 
+    if (js_is_untouched_regexp(ctx, rx)) {
+        JSRegExp *re = &JS_VALUE_GET_OBJ(rx)->u.regexp;
+
+        if (lre_get_flags(str8(re->bytecode)) & LRE_FLAG_GLOBAL)
+            A = js_regexp_match_plain(ctx, rx, S);
+        else
+            A = js_regexp_exec_internal(ctx, rx, S, REGEXP_EXEC_MATCH);
+        JS_FreeValue(ctx, S);
+        return A;
+    }
     flags = JS_GetProperty(ctx, rx, JS_ATOM_flags);
     if (JS_IsException(flags))
         goto exception;
@@ -52846,28 +53109,6 @@ static int value_buffer_append(ValueBuffer *b, JSValue val)
     return 0;
 }
 
-static int js_is_standard_regexp(JSContext *ctx, JSValueConst rx)
-{
-    JSValue val;
-    int res;
-
-    val = JS_GetProperty(ctx, rx, JS_ATOM_constructor);
-    if (JS_IsException(val))
-        return -1;
-    // rx.constructor === RegExp
-    res = js_same_value(ctx, val, ctx->regexp_ctor);
-    JS_FreeValue(ctx, val);
-    if (res) {
-        val = JS_GetProperty(ctx, rx, JS_ATOM_exec);
-        if (JS_IsException(val))
-            return -1;
-        // rx.exec === RE_exec
-        res = JS_IsCFunction(ctx, val, js_regexp_exec, 0);
-        JS_FreeValue(ctx, val);
-    }
-    return res;
-}
-
 static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
                                         int argc, JSValueConst *argv)
 {
@@ -52876,8 +53117,6 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
     JSValueConst args[6];
     JSValue flags, str, rep_val, matched, tab, rep_str, namedCaptures, res;
     JSString *p, *sp, *rp;
-    JSRegExp *re;
-    int re_flags;
     StringBuffer b_s, *b = &b_s;
     ValueBuffer v_b, *results = &v_b;
     int nextSourcePosition, n, j, functionalReplace, is_global, fullUnicode;
@@ -52911,6 +53150,12 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
         rp = JS_VALUE_GET_STRING(rep_val);
     }
 
+    if (js_is_untouched_regexp(ctx, rx) &&
+        (rp ? string_indexof_char(rp, '$', 0) < 0 :
+         !lre_get_groupnames(str8(JS_VALUE_GET_OBJ(rx)->u.regexp.bytecode)))) {
+        res = js_regexp_replace_plain(ctx, rx, str, rp, rep);
+        goto done;
+    }
     flags = JS_GetProperty(ctx, rx, JS_ATOM_flags);
     if (JS_IsException(flags))
         goto exception;
@@ -52929,17 +53174,6 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
             goto exception;
     }
 
-    /* 'flags' may be a property of the script's own */
-    re = js_get_regexp(ctx, rx, false);
-    re_flags = re ? lre_get_flags(str8(re->bytecode)) : 0;
-    if (rp && string_indexof_char(rp, '$', 0) < 0 && is_global &&
-        (re_flags & LRE_FLAG_GLOBAL) &&
-        fullUnicode == !!(re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) &&
-        js_is_standard_regexp(ctx, rx)) {
-        /* use faster version for simple cases */
-        res = js_regexp_replace_text(ctx, rx, str, rp);
-        goto done;
-    }
     for(;;) {
         JSValue result;
         result = JS_RegExpExec(ctx, rx, str);
@@ -53152,6 +53386,14 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
     ctor = JS_SpeciesConstructor(ctx, rx, ctx->regexp_ctor);
     if (JS_IsException(ctor))
         goto exception;
+    if ((JS_IsUndefined(argv[1]) || JS_VALUE_GET_TAG(argv[1]) == JS_TAG_INT) &&
+        js_same_value(ctx, ctor, ctx->regexp_ctor) &&
+        js_is_untouched_regexp(ctx, rx) &&
+        !(lre_get_flags(str8(JS_VALUE_GET_OBJ(rx)->u.regexp.bytecode)) & LRE_FLAG_STICKY)) {
+        lim = JS_IsUndefined(argv[1]) ? UINT32_MAX : (uint32_t)JS_VALUE_GET_INT(argv[1]);
+        A = js_regexp_split_plain(ctx, rx, str, lim);
+        goto done;
+    }
     flags = JS_ToStringFree(ctx, JS_GetProperty(ctx, rx, JS_ATOM_flags));
     if (JS_IsException(flags))
         goto exception;
