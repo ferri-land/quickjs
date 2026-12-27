@@ -590,7 +590,11 @@ size_t u32toa(char *buf, uint32_t n)
 {
     char buf1[10], *q;
     size_t len;
-    
+
+    if (n < 10) {
+        buf[0] = n + '0';
+        return 1;
+    }
     q = buf1 + sizeof(buf1);
     do {
         *--q = n % 10 + '0';
@@ -1104,6 +1108,249 @@ static void dtoa_free(void *ptr)
 #endif
 
 /* return the length */
+/* The shortest digits of a number with few of them, as most have, or 0 if it is
+   none. If m / 10^k with m < 2^52 is the double nearest to it, no other m does
+   for that k: two of them are at least a unit in the last place apart. So the
+   smallest k for which there is one gives the shortest digits, and they are the
+   nearest. The division is of two exact values and rounds once. */
+static int js_dtoa_short(char *buf, double d)
+{
+    static const double pow10[] = { 1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6 };
+    uint64_t m, n, p;
+    double a, x;
+    char *q = buf;
+    int k, i;
+
+    a = fabs(d);
+    if (!(a >= 1e-3 && a < 1e15))
+        return 0;
+    for(k = 0;; k++) {
+        if (k == countof(pow10))
+            return 0;
+        x = a * pow10[k];
+        if (x >= (double)((uint64_t)1 << 52))
+            return 0;
+        m = (uint64_t)(x + 0.5);
+        if ((double)m / pow10[k] == a)
+            break;
+    }
+    if (d < 0)
+        *q++ = '-';
+    p = (uint64_t)pow10[k];
+    n = m / p;
+    m -= n * p;
+    q += u64toa(q, n);
+    if (k > 0) {
+        *q = '.';
+        for(i = k; i > 0; i--) {
+            q[i] = '0' + m % 10;
+            m /= 10;
+        }
+        q += k + 1;
+    }
+    *q = '\0';
+    return q - buf;
+}
+
+/* 10^k to 64 bits, for every eighth k from -348 */
+static const uint64_t cached_pow10[87] = {
+    UINT64_C(0xfa8fd5a0081c0288), UINT64_C(0xbaaee17fa23ebf76), UINT64_C(0x8b16fb203055ac76),
+    UINT64_C(0xcf42894a5dce35ea), UINT64_C(0x9a6bb0aa55653b2d), UINT64_C(0xe61acf033d1a45df),
+    UINT64_C(0xab70fe17c79ac6ca), UINT64_C(0xff77b1fcbebcdc4f), UINT64_C(0xbe5691ef416bd60c),
+    UINT64_C(0x8dd01fad907ffc3c), UINT64_C(0xd3515c2831559a83), UINT64_C(0x9d71ac8fada6c9b5),
+    UINT64_C(0xea9c227723ee8bcb), UINT64_C(0xaecc49914078536d), UINT64_C(0x823c12795db6ce57),
+    UINT64_C(0xc21094364dfb5637), UINT64_C(0x9096ea6f3848984f), UINT64_C(0xd77485cb25823ac7),
+    UINT64_C(0xa086cfcd97bf97f4), UINT64_C(0xef340a98172aace5), UINT64_C(0xb23867fb2a35b28e),
+    UINT64_C(0x84c8d4dfd2c63f3b), UINT64_C(0xc5dd44271ad3cdba), UINT64_C(0x936b9fcebb25c996),
+    UINT64_C(0xdbac6c247d62a584), UINT64_C(0xa3ab66580d5fdaf6), UINT64_C(0xf3e2f893dec3f126),
+    UINT64_C(0xb5b5ada8aaff80b8), UINT64_C(0x87625f056c7c4a8b), UINT64_C(0xc9bcff6034c13053),
+    UINT64_C(0x964e858c91ba2655), UINT64_C(0xdff9772470297ebd), UINT64_C(0xa6dfbd9fb8e5b88f),
+    UINT64_C(0xf8a95fcf88747d94), UINT64_C(0xb94470938fa89bcf), UINT64_C(0x8a08f0f8bf0f156b),
+    UINT64_C(0xcdb02555653131b6), UINT64_C(0x993fe2c6d07b7fac), UINT64_C(0xe45c10c42a2b3b06),
+    UINT64_C(0xaa242499697392d3), UINT64_C(0xfd87b5f28300ca0e), UINT64_C(0xbce5086492111aeb),
+    UINT64_C(0x8cbccc096f5088cc), UINT64_C(0xd1b71758e219652c), UINT64_C(0x9c40000000000000),
+    UINT64_C(0xe8d4a51000000000), UINT64_C(0xad78ebc5ac620000), UINT64_C(0x813f3978f8940984),
+    UINT64_C(0xc097ce7bc90715b3), UINT64_C(0x8f7e32ce7bea5c70), UINT64_C(0xd5d238a4abe98068),
+    UINT64_C(0x9f4f2726179a2245), UINT64_C(0xed63a231d4c4fb27), UINT64_C(0xb0de65388cc8ada8),
+    UINT64_C(0x83c7088e1aab65db), UINT64_C(0xc45d1df942711d9a), UINT64_C(0x924d692ca61be758),
+    UINT64_C(0xda01ee641a708dea), UINT64_C(0xa26da3999aef774a), UINT64_C(0xf209787bb47d6b85),
+    UINT64_C(0xb454e4a179dd1877), UINT64_C(0x865b86925b9bc5c2), UINT64_C(0xc83553c5c8965d3d),
+    UINT64_C(0x952ab45cfa97a0b3), UINT64_C(0xde469fbd99a05fe3), UINT64_C(0xa59bc234db398c25),
+    UINT64_C(0xf6c69a72a3989f5c), UINT64_C(0xb7dcbf5354e9bece), UINT64_C(0x88fcf317f22241e2),
+    UINT64_C(0xcc20ce9bd35c78a5), UINT64_C(0x98165af37b2153df), UINT64_C(0xe2a0b5dc971f303a),
+    UINT64_C(0xa8d9d1535ce3b396), UINT64_C(0xfb9b7cd9a4a7443c), UINT64_C(0xbb764c4ca7a44410),
+    UINT64_C(0x8bab8eefb6409c1a), UINT64_C(0xd01fef10a657842c), UINT64_C(0x9b10a4e5e9913129),
+    UINT64_C(0xe7109bfba19c0c9d), UINT64_C(0xac2820d9623bf429), UINT64_C(0x80444b5e7aa7cf85),
+    UINT64_C(0xbf21e44003acdd2d), UINT64_C(0x8e679c2f5e44ff8f), UINT64_C(0xd433179d9c8cb841),
+    UINT64_C(0x9e19db92b4e31ba9), UINT64_C(0xeb96bf6ebadf77d9), UINT64_C(0xaf87023b9bf0ee6b)
+};
+
+/* its binary exponent */
+static inline int cached_pow10_exp(int k)
+{
+    return ((k * 217706) >> 16) - 63;
+}
+
+static inline uint64_t mul_high_round(uint64_t a, uint64_t b)
+{
+#if defined(__SIZEOF_INT128__)
+    return ((unsigned __int128)a * b + ((uint64_t)1 << 63)) >> 64;
+#else
+    uint64_t a0 = (uint32_t)a, a1 = a >> 32, b0 = (uint32_t)b, b1 = b >> 32;
+    uint64_t p01 = a0 * b1, p10 = a1 * b0, mid;
+
+    mid = ((a0 * b0) >> 32) + (uint32_t)p01 + (uint32_t)p10 + ((uint32_t)1 << 31);
+    return a1 * b1 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+#endif
+}
+
+/* Move the last digit towards the number itself, and tell whether what stands
+   is then certain to be the nearest of the shortest. */
+static bool grisu_round(char *last, uint64_t distance, uint64_t interval,
+                        uint64_t rest, uint64_t ten_kappa, uint64_t unit)
+{
+    uint64_t near = distance - unit, far = distance + unit;
+
+    while (rest < near && interval - rest >= ten_kappa &&
+           (rest + ten_kappa < near || near - rest >= rest + ten_kappa - near)) {
+        (*last)--;
+        rest += ten_kappa;
+    }
+    if (rest < far && interval - rest >= ten_kappa &&
+        (rest + ten_kappa < far || far - rest > rest + ten_kappa - far))
+        return false;
+    return 2 * unit <= rest && rest <= interval - 4 * unit;
+}
+
+/* The shortest digits of a positive double, and in '*ppoint' where among them
+   the point is. This is Grisu3 (Loitsch, "Printing Floating-Point Numbers
+   Quickly and Accurately with Integers"): it returns 0 for the one number in
+   200 that 64 bits don't settle. */
+static int js_grisu3(char *digits, double d, int *ppoint)
+{
+    uint64_t a, f, w, lo, hi, c, one, frac, interval, unit, distance, rest;
+    uint32_t ints, div;
+    int e, e_hi, k, i, kappa, shift, n = 0;
+
+    a = float64_as_uint64(d);
+    f = a & (((uint64_t)1 << 52) - 1);
+    e = (a >> 52) & 0x7ff;
+    if (e == 0)
+        e = 1;
+    else
+        f |= (uint64_t)1 << 52;
+    e -= 1075;
+    /* the middle to the next double on both sides, as one with 64 bits */
+    shift = clz64(2 * f + 1);
+    e_hi = e - 1 - shift;
+    hi = (2 * f + 1) << shift;
+    if (f == (uint64_t)1 << 52 && e > -1074)
+        lo = (4 * f - 1) << (shift - 1);
+    else
+        lo = (2 * f - 1) << shift;
+    w = f << (shift + 1);
+
+    /* scaled so that the exponent is in -60..-32 */
+    k = -(((e_hi + 61) * 19728) >> 16); /* log10(2) */
+    i = (k + 348 + 7) >> 3;
+    if (i < 0 || i >= countof(cached_pow10))
+        return 0;
+    k = i * 8 - 348;
+    e = e_hi + cached_pow10_exp(k) + 64;
+    if (e < -60 || e > -32)
+        return 0;
+    c = cached_pow10[i];
+    w = mul_high_round(w, c);
+    lo = mul_high_round(lo, c) - 1;
+    hi = mul_high_round(hi, c) + 1;
+
+    unit = 1;
+    interval = hi - lo;
+    distance = hi - w;
+    shift = -e;
+    one = (uint64_t)1 << shift;
+    ints = hi >> shift;
+    frac = hi & (one - 1);
+    div = 1;
+    kappa = 1;
+    while (ints / div >= 10) {
+        div *= 10;
+        kappa++;
+    }
+    while (kappa > 0) {
+        digits[n++] = '0' + ints / div;
+        ints %= div;
+        kappa--;
+        rest = ((uint64_t)ints << shift) + frac;
+        if (rest < interval) {
+            if (!grisu_round(&digits[n - 1], distance, interval, rest,
+                             (uint64_t)div << shift, unit))
+                return 0;
+            goto done;
+        }
+        div /= 10;
+    }
+    for(;;) {
+        frac *= 10;
+        unit *= 10;
+        interval *= 10;
+        digits[n++] = '0' + (frac >> shift);
+        frac &= one - 1;
+        kappa--;
+        if (frac < interval) {
+            if (!grisu_round(&digits[n - 1], distance * unit, interval, frac,
+                             one, unit))
+                return 0;
+            break;
+        }
+    }
+ done:
+    *ppoint = n + kappa - k;
+    return n;
+}
+
+static int js_dtoa_grisu(char *buf, double d)
+{
+    char digits[20], *q = buf;
+    int n, point;
+
+    n = js_grisu3(digits, fabs(d), &point);
+    if (n == 0)
+        return 0;
+    if (d < 0)
+        *q++ = '-';
+    if (point > 21 || point <= -6) {
+        *q++ = digits[0];
+        if (n > 1) {
+            *q++ = '.';
+            memcpy(q, digits + 1, n - 1);
+            q += n - 1;
+        }
+        *q++ = 'e';
+        point--;
+        *q++ = point < 0 ? '-' : '+';
+        q += u32toa(q, abs(point));
+    } else if (point <= 0) {
+        *q++ = '0';
+        *q++ = '.';
+        memset(q, '0', -point);
+        q += -point;
+        memcpy(q, digits, n);
+        q += n;
+    } else if (n <= point) {
+        memcpy(q, digits, n);
+        memset(q + n, '0', point - n);
+        q += point;
+    } else {
+        memcpy(q, digits, point);
+        q[point] = '.';
+        memcpy(q + point + 1, digits + point, n - point);
+        q += n + 1;
+    }
+    *q = '\0';
+    return q - buf;
+}
+
 int js_dtoa(char *buf, double d, int radix, int n_digits, int flags,
             JSDTOATempMem *tmp_mem)
 {
@@ -1113,6 +1360,14 @@ int js_dtoa(char *buf, double d, int radix, int n_digits, int flags,
     mpb_t *tmp1, *mant_max;
     int fmt = flags & JS_DTOA_FORMAT_MASK;
 
+    if (radix == 10 && fmt == JS_DTOA_FORMAT_FREE &&
+        (flags & JS_DTOA_EXP_MASK) == JS_DTOA_EXP_AUTO) {
+        l = js_dtoa_short(buf, d);
+        if (l == 0 && isfinite(d) && d != 0)
+            l = js_dtoa_grisu(buf, d);
+        if (l)
+            return l;
+    }
     tmp1 = dtoa_malloc(&mptr, sizeof(mpb_t) + sizeof(limb_t) * DBIGNUM_LEN_MAX);
     mant_max = dtoa_malloc(&mptr, sizeof(mpb_t) + sizeof(limb_t) * MANT_LEN_MAX);
     assert((mptr - tmp_mem->mem) <= sizeof(JSDTOATempMem) / sizeof(mptr[0]));
@@ -1218,6 +1473,21 @@ int js_dtoa(char *buf, double d, int radix, int n_digits, int flags,
             //            printf("P=%2d: m=0x%016" PRIx64 " e=%d m1=0x%016" PRIx64 " e1=%d\n", P, m, e, m1, e1);
             /* Note: (m, e) is never zero here, so the exponent for m1
                = 0 does not matter */
+            if (!(m1 == m && e1 == e) && m == (uint64_t)1 << 52 &&
+                mant + 1 < mant_max1) {
+                /* The doubles above a power of two are twice as far apart as
+                   those below it: what is a digit up may read back when the
+                   nearest, below, does not. */
+                mpb_set_u64(tmp1, mant + 1);
+                m1 = mul_pow_round_to_d(&e1, tmp1, radix1, radix_shift, E - P, JS_RNDN);
+                if (m1 == m && e1 == e) {
+                    mant++;
+                    while ((mant % radix) == 0) {
+                        mant /= radix;
+                        P--;
+                    }
+                }
+            }
             if (m1 == m && e1 == e) {
             prec_found:
                 P_found = P;
