@@ -230,14 +230,13 @@ typedef enum JSBuiltinClassID {
     JS_CLASS_DOM_EXCEPTION,
     JS_CLASS_CALL_SITE,
     JS_CLASS_RAWJSON,
-#ifdef QJS_ENABLE_WASM
+    // there without QJS_ENABLE_WASM too, for bindings to count on the numbers
     JS_CLASS_WASM_MODULE,       // must be first of the wasm classes
     JS_CLASS_WASM_INSTANCE,
     JS_CLASS_WASM_MEMORY,
     JS_CLASS_WASM_TABLE,
     JS_CLASS_WASM_GLOBAL,
     JS_CLASS_WASM_FUNCTION,
-#endif
 
     JS_CLASS_INIT_COUNT, /* last entry for predefined classes */
 } JSBuiltinClassID;
