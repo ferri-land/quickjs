@@ -134,12 +134,18 @@ m_dep = cc.find_library('m', required: false)
 qjs_sys_deps += m_dep
 qjs_sys_deps += dependency('threads', required: false)
 qjs_sys_deps += dependency('dl', required: false)
+if host_system == 'netbsd'
+  # malloc_usable_size is in libjemalloc
+  jemalloc_dep = cc.find_library('jemalloc', required: true)
+  qjs_sys_deps += jemalloc_dep
+endif
 
 qjs_srcs = files(
   'dtoa.c',
   'libregexp.c',
   'libunicode.c',
   'quickjs.c',
+  'quickjs-wasm.c',
 )
 qjs_hdrs = files(
   'quickjs.h',
@@ -171,6 +177,15 @@ endif
 
 if not get_option('os_clock')
   qjs_c_args += ['-DQJS_DISABLE_OS_CLOCK']
+endif
+
+if get_option('napi')
+  qjs_c_args += ['-DQJS_ENABLE_NAPI']
+  qjs_hdrs += files('js_native_api.h', 'js_native_api_types.h', 'node_api.h')
+endif
+
+if get_option('wasm')
+  qjs_c_args += ['-DQJS_ENABLE_WASM']
 endif
 
 qjs_lib = library(

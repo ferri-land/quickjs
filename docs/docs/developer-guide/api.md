@@ -106,9 +106,11 @@ Conventions:
 - [`JS_NewClassID`](#js_newclassid)
 - [`JS_NewContext`](#js_newcontext)
 - [`JS_NewContextRaw`](#js_newcontextraw)
+- [`JS_NewDOMException`](#js_newdomexception)
 - [`JS_NewFloat64`](#js_newfloat64)
 - [`JS_NewInt32`](#js_newint32)
 - [`JS_NewInt64`](#js_newint64)
+- [`JS_NewNapiAddon`](#js_newnapiaddon)
 - [`JS_NewObject`](#js_newobject)
 - [`JS_NewObjectClass`](#js_newobjectclass)
 - [`JS_NewObjectProtoClass`](#js_newobjectprotoclass)
@@ -140,6 +142,7 @@ Conventions:
 - [`JS_SetPropertyUint32`](#js_setpropertyuint32)
 - [`JS_SetRuntimeOpaque`](#js_setruntimeopaque)
 - [`JS_Throw`](#js_throw)
+- [`JS_ThrowDOMException`](#js_throwdomexception)
 - [`JS_ThrowInternalError`](#js_throwinternalerror)
 - [`JS_ThrowOutOfMemory`](#js_throwoutofmemory)
 - [`JS_ThrowPlainError`](#js_throwplainerror)
@@ -490,6 +493,9 @@ void JS_FreeContext(JSContext *ctx);
 
 Drops a reference to `ctx`, and frees it when it was the last one.
 
+Releasing the embedder's last reference also runs the finalizers of the
+context's [Node-API addons](./intro#node-api-addons).
+
 ### JS_FreePropertyEnum
 
 ```c
@@ -725,7 +731,7 @@ Returns true when `v` is `true` or `false`.
 bool JS_IsError(JSValueConst val);
 ```
 
-Returns true when `val` is an `Error` object.
+Returns true when `val` is an `Error` or `DOMException` object.
 
 ### JS_IsException
 
@@ -978,6 +984,15 @@ Creates a context without built-in objects. Add the ones you need with
 `JS_AddIntrinsicBaseObjects()`, which must come first, and the other
 `JS_AddIntrinsic*()` functions.
 
+### JS_NewDOMException
+
+```c
+JSValue JS_NewDOMException(JSContext *ctx, const char *name, const char *fmt, ...);
+```
+
+Creates a `DOMException` with a name like `"AbortError"` and a
+`printf`-style message, without throwing it.
+
 ### JS_NewFloat64
 
 ```c
@@ -1001,6 +1016,24 @@ JSValue JS_NewInt64(JSContext *ctx, int64_t val);
 ```
 
 Returns a number. Values beyond ±2^53 lose precision.
+
+### JS_NewNapiAddon
+
+```c
+typedef struct napi_value__ *JSNapiInitFunc(struct napi_env__ *env,
+                                            struct napi_value__ *exports);
+JSValue JS_NewNapiAddon(JSContext *ctx, JSNapiInitFunc *init);
+```
+
+Calls the init function of a Node-API addon, usually its
+`napi_register_module_v1`, with a new `napi_env` and an empty exports
+object. Returns what `init` returns, or the exports object if that is
+`NULL`, or `JS_EXCEPTION`.
+
+[Node-API addons](./intro#node-api-addons) explains when the addon's
+finalizers run.
+
+Throws a `TypeError` if QuickJS was built without `-DQJS_ENABLE_NAPI`.
 
 ### JS_NewObject
 
@@ -1300,6 +1333,15 @@ JSValue JS_Throw(JSContext *ctx, JSValue obj);
 
 Throws `obj` and returns `JS_EXCEPTION`, so a C function can end with
 `return JS_Throw(ctx, obj);`. Takes ownership of `obj`.
+
+### JS_ThrowDOMException
+
+```c
+JSValue JS_ThrowDOMException(JSContext *ctx, const char *name, const char *fmt, ...);
+```
+
+Like [`JS_NewDOMException`](#js_newdomexception), but throws the object
+and returns `JS_EXCEPTION`.
 
 ### JS_ThrowInternalError
 

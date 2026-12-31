@@ -69,6 +69,8 @@ DEF(negative_lookahead, 5) /* must come after */
 DEF(set_char_pos, 2) /* store the character position to a register */
 DEF(check_advance, 2) /* check that the register is different from the character position */
 DEF(prev, 1) /* go to the previous char */
+DEF(greedy_next, 5) /* move the saved state forward and goto */
+DEF(greedy_prev, 2) /* move the saved state back by one char */
 
 /* over Latin-1 text what follows, a greedy loop over one of a set of
    characters, in one go: register, 0 or 1 as the least number of them, bitmap

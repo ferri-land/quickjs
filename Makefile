@@ -46,17 +46,22 @@ endif
 all: $(QJS)
 
 amalgam: TEMP := $(shell mktemp -d)
+amalgam: HEADERS := quickjs.h quickjs-libc.h js_native_api.h js_native_api_types.h node_api.h
 amalgam: $(QJS)
 	$(QJS) amalgam.js $(TEMP)/quickjs-amalgam.c
-	cp quickjs.h quickjs-libc.h $(TEMP)
-	cd $(TEMP) && zip -9 quickjs-amalgam.zip quickjs-amalgam.c quickjs.h quickjs-libc.h
+	cp $(HEADERS) $(TEMP)
+	cd $(TEMP) && zip -9 quickjs-amalgam.zip quickjs-amalgam.c $(HEADERS)
 	cp $(TEMP)/quickjs-amalgam.zip $(BUILD_DIR)
-	cd $(TEMP) && $(RM) quickjs-amalgam.zip quickjs-amalgam.c quickjs.h quickjs-libc.h
+	cd $(TEMP) && $(RM) quickjs-amalgam.zip quickjs-amalgam.c $(HEADERS)
 	$(RM) -d $(TEMP)
 
 fuzz:
 	clang -g -O1 -fsanitize=address,undefined,fuzzer -o fuzz fuzz.c
 	./fuzz
+
+fuzz-wasm:
+	clang -g -O1 -fsanitize=address,undefined,fuzzer -o fuzz-wasm fuzz-wasm.c
+	./fuzz-wasm
 
 $(BUILD_DIR):
 	cmake -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DCMAKE_INSTALL_PREFIX=$(INSTALL_PREFIX)
@@ -96,8 +101,11 @@ stats: $(QJS)
 jscheck: CFLAGS=-I. -D_GNU_SOURCE -DJS_CHECK_JSVALUE -Wall -Werror -fsyntax-only -c -o /dev/null
 jscheck:
 	$(CC) $(CFLAGS) api-test.c
+	$(CC) $(CFLAGS) -DQJS_ENABLE_NAPI api-test.c
+	$(CC) $(CFLAGS) -DQJS_ENABLE_WASM api-test.c
 	$(CC) $(CFLAGS) ctest.c
 	$(CC) $(CFLAGS) fuzz.c
+	$(CC) $(CFLAGS) fuzz-wasm.c
 	$(CC) $(CFLAGS) gen/function_source.c
 	$(CC) $(CFLAGS) gen/hello.c
 	$(CC) $(CFLAGS) gen/hello_module.c
@@ -105,9 +113,13 @@ jscheck:
 	$(CC) $(CFLAGS) gen/standalone.c
 	$(CC) $(CFLAGS) gen/test_fib.c
 	$(CC) $(CFLAGS) qjs.c
+	$(CC) $(CFLAGS) -DQJS_ENABLE_NAPI qjs.c
 	$(CC) $(CFLAGS) qjsc.c
 	$(CC) $(CFLAGS) quickjs-libc.c
 	$(CC) $(CFLAGS) quickjs.c
+	$(CC) $(CFLAGS) -DQJS_ENABLE_NAPI quickjs.c
+	$(CC) $(CFLAGS) -DQJS_ENABLE_WASM quickjs.c
+	$(CC) $(CFLAGS) -DQJS_ENABLE_WASM quickjs-wasm.c
 	$(CC) $(CFLAGS) run-test262.c
 
 # effectively .PHONY because it doesn't generate output
@@ -125,6 +137,9 @@ cxxtest: cxxtest.cc quickjs.h
 test: $(QJS)
 	$(RUN262) -c tests.conf
 
+test-napi: $(QJS)
+	tests/napi/run.sh $(QJS)
+
 test262: $(QJS)
 	$(RUN262) -m -c test262.conf -a
 
@@ -137,6 +152,9 @@ test262-update: $(QJS)
 test262-check: $(QJS)
 	$(RUN262) -m -c test262.conf -E -a
 
+wasm-spec: $(QJS)
+	$(RUN262) -c wasm-spec.conf
+
 microbench: $(QJS)
 	$(QJS) tests/microbench.js
 
@@ -146,4 +164,4 @@ unicode_gen: $(BUILD_DIR)
 libunicode-table.h: unicode_gen
 	$(BUILD_DIR)/unicode_gen unicode $@
 
-.PHONY: all amalgam ctest cxxtest debug fuzz jscheck install clean codegen distclean stats test test262 test262-update test262-check microbench unicode_gen $(QJS) $(QJSC)
+.PHONY: all amalgam ctest cxxtest debug fuzz fuzz-wasm jscheck install clean codegen distclean stats test test-napi test262 test262-update test262-check wasm-spec microbench unicode_gen $(QJS) $(QJSC)
