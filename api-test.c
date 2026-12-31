@@ -11,6 +11,9 @@
 #include "quickjs.h"
 #include "quickjs-libc.h"
 #ifdef QJS_ENABLE_NAPI
+#define NAPI_EXPERIMENTAL
+#define NODE_API_EXPERIMENTAL_NO_WARNING
+#define NODE_API_EXPERIMENTAL_BASIC_ENV_OPT_OUT
 #include "js_native_api.h"
 #endif
 #include "cutils.h"
@@ -3696,6 +3699,112 @@ static napi_value napi_init2(napi_env env, napi_value exports)
     return exports;
 }
 
+static int napi_host_calls;
+
+static void napi_host_finalizer(napi_env env, void *data, void *hint)
+{
+    // each of two finalizers deletes the references that both came with
+    napi_ref *refs = data;
+    assert(napi_ok == napi_delete_reference(env, refs[0]));
+    assert(napi_ok == napi_delete_reference(env, refs[1]));
+    napi_host_calls++;
+}
+
+static void napi_host_shared_finalizer(void *data, void *hint)
+{
+    assert(hint == (void *)go_baton);
+    napi_host_calls++;
+}
+
+static void napi_host_created(void *opaque, napi_env env)
+{
+    assert(JS_GetNapiOpaque(env) == opaque);
+    assert(JS_GetNapiContext(env) == napi_ctx);
+    *(napi_env *)opaque = env;
+}
+
+static napi_value napi_host_init(napi_env env, napi_value exports)
+{
+    static napi_ref refs[2];
+    static uint8_t bytes[4];
+    napi_handle_scope scope;
+    napi_value obj, fun, v;
+    uint32_t count;
+    napi_ref ref;
+    void *data;
+    bool ok;
+
+    assert(napi_ok == napi_open_handle_scope(env, &scope));
+    assert(napi_ok == napi_create_object(env, &obj));
+    assert(napi_ok == napi_wrap(env, obj, refs, napi_host_finalizer, NULL,
+                                &refs[0]));
+    assert(napi_ok == napi_add_finalizer(env, obj, refs, napi_host_finalizer,
+                                         NULL, &refs[1]));
+    assert(napi_ok == napi_close_handle_scope(env, scope));
+
+    // what has no identity is gone with the last strong reference
+    assert(napi_ok == napi_create_string_utf8(env, "text", 4, &v));
+    assert(napi_ok == napi_create_reference(env, v, 1, &ref));
+    assert(napi_ok == napi_reference_unref(env, ref, &count));
+    assert(count == 0);
+    assert(napi_ok == napi_get_reference_value(env, ref, &v));
+    assert(v == NULL);
+    assert(napi_ok == napi_reference_ref(env, ref, &count));
+    assert(count == 0);
+    assert(napi_ok == napi_delete_reference(env, ref));
+
+    // no script runs while there is an exception
+    assert(napi_ok == napi_create_function(env, "go", 2, go_callback, NULL,
+                                           &fun));
+    assert(napi_ok == napi_throw_error(env, NULL, "first"));
+    assert(napi_pending_exception ==
+           napi_call_function(env, exports, fun, 0, NULL, &v));
+    assert(napi_ok == napi_get_and_clear_last_exception(env, &v));
+
+    assert(napi_ok == node_api_create_sharedarraybuffer(env, 4, &data, &v));
+    assert(data);
+    assert(napi_ok == node_api_is_sharedarraybuffer(env, v, &ok));
+    assert(ok);
+    assert(napi_ok == node_api_create_external_sharedarraybuffer(
+                          env, bytes, sizeof(bytes),
+                          napi_host_shared_finalizer, go_baton, &v));
+    assert(napi_ok == node_api_set_prototype(env, exports, fun));
+    v = JS_NewNapiValue(env, JS_NewInt32(napi_ctx, 42));
+    assert(napi_ok == node_api_create_object_with_properties(env, fun, &fun,
+                                                             &v, 1, &obj));
+    assert(napi_ok == napi_get_property(env, obj, fun, &v));
+    assert(42 == JS_VALUE_GET_INT(JS_GetNapiValue(v)));
+    assert(napi_invalid_arg == JS_SetNapiError(env, napi_invalid_arg));
+    return NULL;
+}
+
+static void napi_host(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    napi_env env = NULL;
+    JSNapiAddonOptions options = {
+        .api_version = 10,
+        .opaque = &env,
+        .created = napi_host_created,
+    };
+    JSValue obj = JS_NewObject(ctx), ret;
+
+    napi_ctx = ctx;
+    ret = JS_NewNapiAddon2(ctx, napi_host_init, obj, &options);
+    assert(env);
+    assert(JS_VALUE_GET_PTR(ret) == JS_VALUE_GET_PTR(obj));
+    JS_FreeValue(ctx, ret);
+    JS_FreeValue(ctx, obj);
+    JS_RunGC(rt);
+    JS_FreeNapiEnvs(ctx);
+    // one of the two finalizers, and that of the shared memory
+    assert(2 == napi_host_calls);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    assert(2 == napi_host_calls);
+}
+
 // an addon doesn't keep its context alive after the embedder has freed it
 static void napi_context_lifetime(void)
 {
@@ -3930,6 +4039,7 @@ int main(void)
     unwrapped_objects();
     napi();
 #ifdef QJS_ENABLE_NAPI
+    napi_host();
     napi_context_lifetime();
 #endif
     webassembly_intrinsic();

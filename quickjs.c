@@ -70980,6 +70980,8 @@ struct napi_env__ {
     void *data;                     // see napi_set_instance_data()
     napi_finalize finalize_cb;
     void *finalize_hint;
+    int api_version;                // what the addon was built for
+    void *opaque;                   // the host's
 };
 
 struct napi_value__ {
@@ -71003,6 +71005,7 @@ typedef struct NapiRetained {
     JSRuntime *rt;
     uint32_t count;         // napi_ref: v[0] is strong if > 0, else a WeakRef
     JSValue v[2];           // napi_deferred: the resolve and reject functions
+    struct NapiExternal *e; // napi_ref: the finalizer it came with, if any
 } NapiRetained;
 
 typedef struct NapiFunction {
@@ -71017,6 +71020,8 @@ typedef struct NapiExternal {
     void *data;
     napi_finalize cb;
     void *hint;
+    NapiRetained *ref;      // the reference that was made with it, if any
+    bool is_due;            // in napi_env.finalizers
 } NapiExternal;
 
 struct napi_callback_info__ {
@@ -71035,6 +71040,13 @@ static napi_status js_napi_err(napi_env env, napi_status err)
         env->last_err.error_code = err;
     return err;
 }
+
+// What can run a script is refused while an exception is pending, as in node.
+#define JS_NAPI_REFUSE(env)                                         \
+    do {                                                            \
+        if (JS_HasException((env)->ctx))                            \
+            return js_napi_err(env, napi_pending_exception);        \
+    } while (0)
 
 static napi_status js_napi_ret(napi_env env, int ret)
 {
@@ -71118,6 +71130,7 @@ static NapiRetained *js_napi_retain(napi_env env)
     r->count = 0;
     r->v[0] = JS_UNDEFINED;
     r->v[1] = JS_UNDEFINED;
+    r->e = NULL;
     list_add_tail(&r->link, &env->retained);
     return r;
 }
@@ -71158,6 +71171,15 @@ static void js_napi_unref_env(JSRuntime *rt, napi_env env)
         js_free_rt(rt, env);
 }
 
+// Neither the reference nor the finalizer knows of the other any more.
+static void js_napi_part(NapiExternal *e)
+{
+    if (e->ref) {
+        e->ref->e = NULL;
+        e->ref = NULL;
+    }
+}
+
 static void js_napi_call_finalizer(napi_env env, napi_finalize cb,
                                    void *data, void *hint)
 {
@@ -71179,6 +71201,7 @@ static void js_napi_run_finalizers(napi_env env)
     while (!list_empty(&env->finalizers) && !JS_HasException(ctx)) {
         e = list_entry(env->finalizers.next, NapiExternal, link);
         list_del(&e->link);
+        js_napi_part(e);
         js_napi_call_finalizer(env, e->cb, e->data, e->hint);
         js_napi_unref_env(ctx->rt, env);
         js_free(ctx, e);
@@ -71223,10 +71246,12 @@ static void js_napi_defer_finalizer(JSRuntime *rt, NapiExternal *e)
     list_del(&e->link);
     if (e->cb && env->ctx) {
         // addon code must not run inside the garbage collector
+        e->is_due = true;
         list_add_tail(&e->link, &env->finalizers);
         js_napi_schedule_finalizers(env);
         return;
     }
+    js_napi_part(e);
     // only external ArrayBuffers outlive their env; per Node-API their
     // finalizers must not call back into the engine
     if (e->cb)
@@ -71248,6 +71273,7 @@ static int js_napi_finalize_env(napi_env env)
         // the object is still alive, an empty link means "finalized"
         list_del(&e->link);
         init_list_head(&e->link);
+        js_napi_part(e);
         cb = e->cb;
         e->cb = NULL;
         if (!cb)
@@ -71483,6 +71509,8 @@ static NapiExternal *js_napi_alloc_external(napi_env env, void *data,
     e->data = data;
     e->cb = cb;
     e->hint = hint;
+    e->ref = NULL;
+    e->is_due = false;
     return e;
 }
 
@@ -71600,8 +71628,11 @@ static napi_status js_napi_attach(napi_env env, napi_value obj, JSAtom atom,
     if (js_napi_set_private(ctx, obj->v, atom, ext))
         goto exception;
     e->cb = cb;
-    if (result)
+    if (result) {
+        ref->e = e;
+        e->ref = ref;
         *result = ref;
+    }
     return js_napi_err(env, napi_ok);
 exception:
     if (ref)
@@ -71937,6 +71968,7 @@ napi_status napi_create_function(napi_env env, const char *utf8name,
 {
     if (!env || !cb || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSValue val;
     JSAtom name;
@@ -72210,6 +72242,7 @@ napi_status napi_coerce_to_bool(napi_env env, napi_value value,
 {
     if (!env || !value || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     return js_root(env, result, JS_ToBoolean(ctx, value->v));
 }
@@ -72220,6 +72253,7 @@ napi_status napi_coerce_to_number(napi_env env, napi_value value,
 {
     if (!env || !value || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     return js_root(env, result, JS_ToNumber(ctx, value->v));
 }
@@ -72230,6 +72264,7 @@ napi_status napi_coerce_to_object(napi_env env, napi_value value,
 {
     if (!env || !value || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     return js_root(env, result, JS_ToObject(ctx, value->v));
 }
@@ -72240,6 +72275,7 @@ napi_status napi_coerce_to_string(napi_env env, napi_value value,
 {
     if (!env || !value || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     return js_root(env, result, JS_ToString(ctx, value->v));
 }
@@ -72250,6 +72286,7 @@ napi_status napi_get_prototype(napi_env env, napi_value object,
 {
     if (!env || !object || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     if (!JS_IsObject(object->v))
         return js_napi_err(env, napi_object_expected);
@@ -72265,6 +72302,7 @@ napi_status napi_get_all_property_names(napi_env env, napi_value object,
 {
     if (!env || !object || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSValue arr, seen, obj, proto, key;
     JSPropertyDescriptor desc;
@@ -72368,6 +72406,7 @@ napi_status napi_set_property(napi_env env, napi_value object,
 {
     if (!env || !object || !key || !value)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     int ret = JS_SetPropertyValue(ctx, object->v, js_dup(key->v),
                                   js_dup(value->v), JS_PROP_THROW);
@@ -72413,6 +72452,7 @@ napi_status napi_has_property(napi_env env, napi_value object,
 {
     if (!env || !object || !key || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSAtom atom = JS_ValueToAtom(ctx, key->v);
     return js_napi_has_property_atom(env, object, atom, result);
@@ -72424,6 +72464,7 @@ napi_status napi_get_property(napi_env env, napi_value object,
 {
     if (!env || !object || !key || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSValue v = JS_GetPropertyValue(ctx, object->v, js_dup(key->v));
     return js_root(env, result, v);
@@ -72435,6 +72476,7 @@ napi_status napi_delete_property(napi_env env, napi_value object,
 {
     if (!env || !object || !key)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSAtom atom = JS_ValueToAtom(ctx, key->v);
     return js_napi_delete_property_atom(env, object, atom, result);
@@ -72446,6 +72488,7 @@ napi_status napi_has_own_property(napi_env env, napi_value object,
 {
     if (!env || !object || !key || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSAtom atom;
     int ret;
@@ -72468,6 +72511,7 @@ napi_status napi_set_named_property(napi_env env, napi_value object,
 {
     if (!env || !object || !value)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     int ret = JS_SetPropertyStr(ctx, object->v, utf8name, js_dup(value->v));
     return js_napi_ret(env, ret);
@@ -72479,6 +72523,7 @@ napi_status napi_has_named_property(napi_env env, napi_value object,
 {
     if (!env || !object || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSAtom key = JS_NewAtom(ctx, utf8name);
     return js_napi_has_property_atom(env, object, key, result);
@@ -72490,6 +72535,7 @@ napi_status napi_get_named_property(napi_env env, napi_value object,
 {
     if (!env || !object || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSAtom key = JS_NewAtom(ctx, utf8name);
     return js_napi_get_property_atom(env, object, key, result);
@@ -72501,6 +72547,7 @@ napi_status napi_set_element(napi_env env, napi_value object,
 {
     if (!env || !object || !value)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     int ret = JS_SetPropertyUint32(ctx, object->v, index, js_dup(value->v));
     return js_napi_ret(env, ret);
@@ -72512,6 +72559,7 @@ napi_status napi_has_element(napi_env env, napi_value object,
 {
     if (!env || !object || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSAtom atom = JS_NewAtomUInt32(ctx, index);
     return js_napi_has_property_atom(env, object, atom, result);
@@ -72523,6 +72571,7 @@ napi_status napi_get_element(napi_env env, napi_value object,
 {
     if (!env || !object || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSAtom key = JS_NewAtomUInt32(ctx, index);
     return js_napi_get_property_atom(env, object, key, result);
@@ -72534,6 +72583,7 @@ napi_status napi_delete_element(napi_env env, napi_value object,
 {
     if (!env || !object)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSAtom key = JS_NewAtomUInt32(ctx, index);
     return js_napi_delete_property_atom(env, object, key, result);
@@ -72622,6 +72672,7 @@ napi_status napi_define_properties(napi_env env, napi_value object,
 {
     if (!env || !object)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     if (!JS_IsObject(object->v))
         return js_napi_err(env, napi_object_expected);
     return js_napi_define_props(env, object->v, JS_UNDEFINED,
@@ -72650,12 +72701,18 @@ static napi_status js_napi_object_seal_or_freeze(napi_env env,
 NAPI_EXTERN
 napi_status napi_object_freeze(napi_env env, napi_value object)
 {
+    if (!env)
+        return napi_invalid_arg;
+    JS_NAPI_REFUSE(env);
     return js_napi_object_seal_or_freeze(env, object, /*freeze*/true);
 }
 
 NAPI_EXTERN
 napi_status napi_object_seal(napi_env env, napi_value object)
 {
+    if (!env)
+        return napi_invalid_arg;
+    JS_NAPI_REFUSE(env);
     return js_napi_object_seal_or_freeze(env, object, /*freeze*/false);
 }
 
@@ -72674,6 +72731,7 @@ napi_status napi_get_array_length(napi_env env, napi_value value,
 {
     if (!env || !value || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     int64_t len;
 
@@ -72691,6 +72749,7 @@ napi_status napi_strict_equals(napi_env env, napi_value lhs, napi_value rhs,
 {
     if (!env || !lhs || !rhs || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     *result = js_strict_eq(ctx, lhs->v, rhs->v);
     return js_napi_err(env, napi_ok);
@@ -72742,6 +72801,7 @@ napi_status napi_call_function(napi_env env, napi_value recv, napi_value func,
 {
     if (!env || !recv || !func)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     return js_napi_call(env, recv, func, argc, argv, result,
                         /*construct*/false);
 }
@@ -72753,6 +72813,7 @@ napi_status napi_new_instance(napi_env env, napi_value constructor,
 {
     if (!env || !constructor || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     return js_napi_call(env, NULL, constructor, argc, argv, result,
                         /*construct*/true);
 }
@@ -72763,6 +72824,7 @@ napi_status napi_instanceof(napi_env env, napi_value object,
 {
     if (!env || !object || !constructor || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     if (!JS_IsFunction(ctx, constructor->v)) {
         JS_ThrowTypeError(ctx, "Constructor must be a function");
@@ -72818,6 +72880,7 @@ napi_status napi_define_class(napi_env env, const char *utf8name,
 {
     if (!env || !constructor || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSValue ctor, proto;
     napi_status status;
@@ -72852,6 +72915,7 @@ napi_status napi_wrap(napi_env env, napi_value js_object, void *native_object,
 {
     if (!env || !js_object)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSAtom atom;
 
@@ -72952,16 +73016,44 @@ napi_status napi_get_value_external(napi_env env, napi_value value,
     return js_napi_err(env, napi_ok);
 }
 
+// Have |ref| hold |val| weakly. What cannot die is held as it is, and what has
+// no identity is gone at once.
+static int js_napi_weaken(JSContext *ctx, napi_ref ref, JSValueConst val)
+{
+    JSValue v;
+
+    if (is_valid_weakref_target(val)) {
+        v = js_weakref_new(ctx, JS_UNDEFINED, val);
+        if (JS_IsException(v))
+            return -1;
+    } else if (JS_IsSymbol(val)) {
+        v = js_dup(val);
+    } else {
+        v = JS_UNDEFINED;
+    }
+    JS_FreeValue(ctx, ref->v[0]);
+    ref->v[0] = v;
+    return 0;
+}
+
+static JSValue js_napi_ref_value(napi_ref ref)
+{
+    if (ref->count || JS_IsSymbol(ref->v[0]))
+        return js_dup(ref->v[0]);
+    return js_weakref_get(ref->v[0]);
+}
+
 NAPI_EXTERN
 napi_status napi_create_reference(napi_env env, napi_value value,
                                   uint32_t initial_refcount, napi_ref *result)
 {
     if (!env || !value || !result)
         return js_napi_err(env, napi_invalid_arg);
-    JSContext *ctx = env->ctx;
     NapiRetained *r;
 
-    if (!is_valid_weakref_target(value->v))
+    // node takes any value from version 10 on
+    if (env->api_version < 10 && !JS_IsObject(value->v) &&
+        !JS_IsSymbol(value->v))
         return js_napi_err(env, napi_invalid_arg);
     r = js_napi_retain(env);
     if (!r)
@@ -72969,12 +73061,9 @@ napi_status napi_create_reference(napi_env env, napi_value value,
     r->count = initial_refcount;
     if (r->count) {
         r->v[0] = js_dup(value->v);
-    } else {
-        r->v[0] = js_weakref_new(ctx, JS_UNDEFINED, value->v);
-        if (JS_IsException(r->v[0])) {
-            js_napi_release(r);
-            return js_napi_err(env, napi_pending_exception);
-        }
+    } else if (js_napi_weaken(env->ctx, r, value->v)) {
+        js_napi_release(r);
+        return js_napi_err(env, napi_pending_exception);
     }
     *result = r;
     return js_napi_err(env, napi_ok);
@@ -72985,6 +73074,18 @@ napi_status napi_delete_reference(napi_env env, napi_ref ref)
 {
     if (!env || !ref)
         return js_napi_err(env, napi_invalid_arg);
+    NapiExternal *e = ref->e;
+
+    // the finalizer that the reference came with goes with it
+    if (e) {
+        js_napi_part(e);
+        e->cb = NULL;
+        if (e->is_due) {
+            list_del(&e->link);
+            js_napi_unref_env(ref->rt, env);
+            js_free_rt(ref->rt, e);
+        }
+    }
     js_napi_release(ref);
     return js_napi_err(env, napi_ok);
 }
@@ -72998,11 +73099,15 @@ napi_status napi_reference_ref(napi_env env, napi_ref ref, uint32_t *result)
     JSValue v;
 
     if (ref->count == 0) {
-        v = js_weakref_get(ref->v[0]);
+        v = js_napi_ref_value(ref);
+        // nothing brings back what was collected, the count stays at zero
+        if (JS_IsUndefined(v))
+            goto done;
         JS_FreeValue(ctx, ref->v[0]);
         ref->v[0] = v;
     }
     ref->count++;
+done:
     if (result)
         *result = ref->count;
     return js_napi_err(env, napi_ok);
@@ -73013,20 +73118,12 @@ napi_status napi_reference_unref(napi_env env, napi_ref ref, uint32_t *result)
 {
     if (!env || !ref)
         return js_napi_err(env, napi_invalid_arg);
-    JSContext *ctx = env->ctx;
-    JSValue v;
 
     if (ref->count == 0)
         return js_napi_err(env, napi_generic_failure);
-    if (--ref->count == 0 && !JS_IsUndefined(ref->v[0])) {
-        v = js_weakref_new(ctx, JS_UNDEFINED, ref->v[0]);
-        if (JS_IsException(v)) {
-            ref->count++;
-            return js_napi_err(env, napi_pending_exception);
-        }
-        JS_FreeValue(ctx, ref->v[0]);
-        ref->v[0] = v;
-    }
+    if (ref->count == 1 && js_napi_weaken(env->ctx, ref, ref->v[0]))
+        return js_napi_err(env, napi_pending_exception);
+    ref->count--;
     if (result)
         *result = ref->count;
     return js_napi_err(env, napi_ok);
@@ -73038,14 +73135,9 @@ napi_status napi_get_reference_value(napi_env env, napi_ref ref,
 {
     if (!env || !ref || !result)
         return js_napi_err(env, napi_invalid_arg);
-    JSValue v;
+    JSValue v = js_napi_ref_value(ref);
 
-    if (ref->count) {
-        v = js_dup(ref->v[0]);
-    } else {
-        v = js_weakref_get(ref->v[0]);
-    }
-    if (JS_IsUndefined(v)) {
+    if (ref->count == 0 && JS_IsUndefined(v)) {
         *result = NULL; // collected
         return js_napi_err(env, napi_ok);
     }
@@ -73116,6 +73208,7 @@ napi_status napi_throw(napi_env env, napi_value error)
 {
     if (!env || !error)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JS_Throw(ctx, js_dup(error->v));
     return js_napi_err(env, napi_ok);
@@ -73141,6 +73234,9 @@ static napi_status js_napi_throw_error_of(napi_env env, const char *code,
 NAPI_EXTERN
 napi_status napi_throw_error(napi_env env, const char *code, const char *msg)
 {
+    if (!env)
+        return napi_invalid_arg;
+    JS_NAPI_REFUSE(env);
     return js_napi_throw_error_of(env, code, msg, JS_PLAIN_ERROR);
 }
 
@@ -73148,6 +73244,9 @@ NAPI_EXTERN
 napi_status napi_throw_type_error(napi_env env, const char *code,
                                   const char *msg)
 {
+    if (!env)
+        return napi_invalid_arg;
+    JS_NAPI_REFUSE(env);
     return js_napi_throw_error_of(env, code, msg, JS_TYPE_ERROR);
 }
 
@@ -73155,6 +73254,9 @@ NAPI_EXTERN
 napi_status napi_throw_range_error(napi_env env, const char *code,
                                    const char *msg)
 {
+    if (!env)
+        return napi_invalid_arg;
+    JS_NAPI_REFUSE(env);
     return js_napi_throw_error_of(env, code, msg, JS_RANGE_ERROR);
 }
 
@@ -73162,6 +73264,9 @@ NAPI_EXTERN
 napi_status node_api_throw_syntax_error(napi_env env, const char *code,
                                         const char *msg)
 {
+    if (!env)
+        return napi_invalid_arg;
+    JS_NAPI_REFUSE(env);
     return js_napi_throw_error_of(env, code, msg, JS_SYNTAX_ERROR);
 }
 
@@ -73211,6 +73316,7 @@ napi_status napi_create_arraybuffer(napi_env env, size_t byte_length,
 {
     if (!env || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSValue obj = js_array_buffer_constructor1(ctx, JS_UNDEFINED, byte_length,
                                                NULL);
@@ -73222,6 +73328,18 @@ napi_status napi_create_arraybuffer(napi_env env, size_t byte_length,
     }
     return js_root(env, result, obj);
 }
+
+static JSArrayBuffer *js_napi_get_memory(JSValueConst val)
+{
+    if (JS_GetClassID(val) == JS_CLASS_SHARED_ARRAY_BUFFER)
+        return JS_GetOpaque(val, JS_CLASS_SHARED_ARRAY_BUFFER);
+    return JS_GetOpaque(val, JS_CLASS_ARRAY_BUFFER);
+}
+
+NAPI_EXTERN
+napi_status node_api_post_finalizer(node_api_basic_env basic_env,
+                                    napi_finalize finalize_cb,
+                                    void *finalize_data, void *finalize_hint);
 
 static void *js_napi_free_external_arraybuffer(JSRuntime *rt, void *opaque,
                                                void *ptr, size_t size)
@@ -73249,6 +73367,18 @@ napi_status napi_create_external_arraybuffer(napi_env env, void *external_data,
     NapiExternal *e;
     JSValue obj;
 
+    if (!external_data) {
+        // no memory makes a detached buffer, as in node, and its finalizer
+        // has nothing to wait for
+        obj = JS_NewArrayBufferCopy(ctx, NULL, 0);
+        if (JS_IsException(obj))
+            return js_napi_err(env, napi_pending_exception);
+        JS_DetachArrayBuffer(ctx, obj);
+        if (finalize_cb)
+            node_api_post_finalizer((node_api_basic_env)env, finalize_cb, NULL,
+                                    finalize_hint);
+        return js_root(env, result, obj);
+    }
     e = NULL;
     free_func = NULL;
     if (finalize_cb) {
@@ -73275,9 +73405,9 @@ napi_status napi_get_arraybuffer_info(napi_env env, napi_value obj,
 {
     if (!env || !obj)
         return js_napi_err(env, napi_invalid_arg);
-    if (!JS_IsArrayBuffer(obj->v))
+    JSArrayBuffer *abuf = js_napi_get_memory(obj->v);
+    if (!abuf)
         return js_napi_err(env, napi_invalid_arg);
-    JSArrayBuffer *abuf = JS_GetOpaque(obj->v, JS_CLASS_ARRAY_BUFFER);
     if (data)
         *data = abuf->data;
     if (byte_length)
@@ -73325,6 +73455,41 @@ napi_status napi_is_typedarray(napi_env env, napi_value value, bool *result)
     return js_napi_err(env, napi_ok);
 }
 
+static napi_status js_napi_bad_view(napi_env env, const char *code,
+                                    const char *msg)
+{
+    js_napi_throw_error_of(env, code, msg, JS_RANGE_ERROR);
+    return js_napi_err(env, napi_pending_exception);
+}
+
+// Throws what node does for a view that is not within its memory.
+static napi_status js_napi_check_view(napi_env env, JSArrayBuffer *abuf,
+                                      int type, size_t byte_offset,
+                                      size_t length)
+{
+    int size_log2 = type < 0 ? 0 : typed_array_size_log2[type];
+    char msg[64];
+
+    if (byte_offset & ((1 << size_log2) - 1)) {
+        snprintf(msg, sizeof(msg),
+                 "start offset of typed array should be a multiple of %d",
+                 1 << size_log2);
+        return js_napi_bad_view(env, "ERR_NAPI_INVALID_TYPEDARRAY_ALIGNMENT",
+                                msg);
+    }
+    if (length <= (SIZE_MAX >> size_log2) &&
+        byte_offset <= abuf->byte_length &&
+        (length << size_log2) <= abuf->byte_length - byte_offset)
+        return napi_ok;
+    if (type < 0)
+        return js_napi_bad_view(env, "ERR_NAPI_INVALID_DATAVIEW_ARGS",
+                                "byte_offset + byte_length should be less than "
+                                "or equal to the size in bytes of the array "
+                                "passed in");
+    return js_napi_bad_view(env, "ERR_NAPI_INVALID_TYPEDARRAY_LENGTH",
+                            "Invalid typed array length");
+}
+
 static const uint8_t napi2qjs[] = {
     [napi_int8_array]           = JS_TYPED_ARRAY_INT8,
     [napi_uint8_array]          = JS_TYPED_ARRAY_UINT8,
@@ -73348,11 +73513,15 @@ static napi_status js_napi_create_view(napi_env env, int type, size_t length,
         return js_napi_err(env, napi_invalid_arg);
     JSContext *ctx = env->ctx;
     JSValue argv[3], obj;
+    JSArrayBuffer *abuf;
+    napi_status status;
 
-    if (!JS_IsArrayBuffer(arraybuffer->v))
+    abuf = js_napi_get_memory(arraybuffer->v);
+    if (!abuf)
         return js_napi_err(env, napi_invalid_arg);
-    // the constructors throw a RangeError for bad offsets and lengths;
-    // sizes over INT64_MAX turn negative and are rejected likewise
+    status = js_napi_check_view(env, abuf, type, byte_offset, length);
+    if (status != napi_ok)
+        return status;
     argv[0] = arraybuffer->v;
     argv[1] = js_int64(byte_offset);
     argv[2] = js_int64(length);
@@ -73370,6 +73539,9 @@ napi_status napi_create_typedarray(napi_env env, napi_typedarray_type type,
                                    size_t length, napi_value arraybuffer,
                                    size_t byte_offset, napi_value *result)
 {
+    if (!env)
+        return napi_invalid_arg;
+    JS_NAPI_REFUSE(env);
     if ((unsigned)type >= countof(napi2qjs))
         return js_napi_err(env, napi_invalid_arg);
     return js_napi_create_view(env, napi2qjs[type], length, arraybuffer,
@@ -73426,6 +73598,9 @@ napi_status napi_create_dataview(napi_env env, size_t length,
                                  napi_value arraybuffer, size_t byte_offset,
                                  napi_value *result)
 {
+    if (!env)
+        return napi_invalid_arg;
+    JS_NAPI_REFUSE(env);
     return js_napi_create_view(env, /*type*/-1, length, arraybuffer,
                                byte_offset, result);
 }
@@ -73490,6 +73665,7 @@ napi_status napi_create_promise(napi_env env, napi_deferred *deferred,
 {
     if (!env || !deferred || !promise)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     NapiRetained *r;
     JSValue p;
@@ -73551,6 +73727,7 @@ napi_status napi_run_script(napi_env env, napi_value script, napi_value *result)
 {
     if (!env || !script || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     const char *str;
     size_t len;
@@ -73592,6 +73769,7 @@ napi_status napi_create_date(napi_env env, double time, napi_value *result)
 {
     if (!env || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     return js_root(env, result, JS_NewDate(ctx, time));
 }
@@ -73610,6 +73788,7 @@ napi_status napi_get_date_value(napi_env env, napi_value value, double *result)
 {
     if (!env || !value || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     if (!JS_IsDate(value->v))
         return js_napi_err(env, napi_date_expected);
@@ -73667,6 +73846,7 @@ napi_status napi_create_bigint_words(napi_env env, int sign_bit,
 {
     if (!env || !words || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     JSValue v;
 
@@ -73780,6 +73960,7 @@ napi_status napi_type_tag_object(napi_env env, napi_value value,
 {
     if (!env || !value || !type_tag)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSContext *ctx = env->ctx;
     uint64_t words[2];
     JSAtom atom;
@@ -73809,6 +73990,7 @@ napi_status napi_check_object_type_tag(napi_env env, napi_value value,
 {
     if (!env || !value || !type_tag || !result)
         return js_napi_err(env, napi_invalid_arg);
+    JS_NAPI_REFUSE(env);
     JSRuntime *rt = env->ctx->rt;
     uint64_t words[2];
     JSValue *ptag;
@@ -73875,6 +74057,8 @@ JSValue JS_NewNapiAddon(JSContext *ctx, JSNapiInitFunc *init)
     js_napi_close_handle_scope(ctx, &scope);
     return val;
 }
+
+#include "quickjs-napi-host.h"
 
 #else // QJS_ENABLE_NAPI
 

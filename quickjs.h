@@ -1238,6 +1238,31 @@ typedef struct napi_value__ *JSNapiInitFunc(struct napi_env__ *env,
                                             struct napi_value__ *exports);
 JS_EXTERN JSValue JS_NewNapiAddon(JSContext *ctx, JSNapiInitFunc *init);
 
+// For a host that implements the functions of node_api.h which depend on its
+// event loop. All of it needs QJS_ENABLE_NAPI.
+typedef struct JSNapiAddonOptions {
+    int api_version;    // what node_api_module_get_api_version_v1() returns
+    void *opaque;       // see JS_GetNapiOpaque()
+    // called with the new environment before the addon is
+    void (*created)(void *opaque, struct napi_env__ *env);
+} JSNapiAddonOptions;
+// Like JS_NewNapiAddon(), but the addon adds its exports to |exports|.
+JS_EXTERN JSValue JS_NewNapiAddon2(JSContext *ctx, JSNapiInitFunc *init,
+                                   JSValueConst exports,
+                                   const JSNapiAddonOptions *options);
+// NULL once the context is gone
+JS_EXTERN JSContext *JS_GetNapiContext(struct napi_env__ *env);
+JS_EXTERN void *JS_GetNapiOpaque(struct napi_env__ *env);
+// Sets what napi_get_last_error_info() returns, and returns |status|.
+JS_EXTERN int JS_SetNapiError(struct napi_env__ *env, int status);
+// Makes a handle in the current scope, takes ownership of |val|.
+JS_EXTERN struct napi_value__ *JS_NewNapiValue(struct napi_env__ *env, JSValue val);
+JS_EXTERN JSValueConst JS_GetNapiValue(struct napi_value__ *value);
+// Runs the finalizers that the addons of |ctx| are still owed and frees their
+// environments. JS_FreeContext() does so for the last reference, but the last
+// one need not be the host's to time.
+JS_EXTERN void JS_FreeNapiEnvs(JSContext *ctx);
+
 JS_EXTERN JSValue JS_GetProperty(JSContext *ctx, JSValueConst this_obj, JSAtom prop);
 JS_EXTERN JSValue JS_GetPropertyUint32(JSContext *ctx, JSValueConst this_obj,
                                        uint32_t idx);
